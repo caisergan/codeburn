@@ -43,6 +43,7 @@ final class AntigravityQuotaTests: XCTestCase {
     private static func makeDeps(
         ps: String,
         lsof: String = "",
+        lsofByPid: [String: String] = [:],
         psError: Error? = nil,
         recorder: CallRecorder,
         log: LogRecorder = LogRecorder(),
@@ -54,6 +55,9 @@ final class AntigravityQuotaTests: XCTestCase {
                     if let psError { throw psError }
                     return ps
                 }
+                if let pid = arguments.last, let scoped = lsofByPid[pid] {
+                    return scoped
+                }
                 return lsof
             },
             request: { port, tls, path, _, csrf in
@@ -63,6 +67,26 @@ final class AntigravityQuotaTests: XCTestCase {
             now: { Self.now },
             log: { log.record($0) }
         )
+    }
+
+    private static func isoTimestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+
+    private static func summaryJSON(
+        fiveHourRemaining: Double,
+        fiveHourReset: Date,
+        weeklyRemaining: Double,
+        weeklyReset: Date
+    ) -> String {
+        """
+        {"response":{"groups":[{"displayName":"Gemini Models","buckets":[\
+        {"bucketId":"gemini-5h","window":"5h","displayName":"Five Hour Limit Remaining","remainingFraction":\(fiveHourRemaining),"resetTime":"\(isoTimestamp(fiveHourReset))"},\
+        {"bucketId":"gemini-weekly","window":"weekly","displayName":"Weekly Limit Remaining","remainingFraction":\(weeklyRemaining),"resetTime":"\(isoTimestamp(weeklyReset))"}\
+        ]}]}}
+        """
     }
 
     // MARK: - Process classification
@@ -371,5 +395,215 @@ final class AntigravityQuotaTests: XCTestCase {
         XCTAssertFalse(logged.contains("sk-secret"))
         XCTAssertFalse(logged.contains("eyJabc"))
         XCTAssertFalse(logged.contains("\u{0}"))
+    }
+
+    // MARK: - Stale snapshot preference
+
+    func testIsStaleSnapshotChecksGraceWindowAcrossWindowsAndGroups() {
+        let now = Self.now
+        let grace = AntigravitySubscriptionService.staleResetGraceSeconds
+        // No reset timestamps -> fresh.
+        XCTAssertFalse(AntigravitySubscriptionService.isStaleSnapshot(
+            windows: [AntigravityUsage.Window(label: "w", usedPercent: 10, resetsAt: nil)],
+            groups: [AntigravityUsage.Group(
+                id: "gemini", name: "Gemini", models: [],
+                fiveHour: .init(remainingFraction: 0.9, resetsAt: nil),
+                weekly: .init(remainingFraction: 0.8, resetsAt: nil)
+            )],
+            now: now
+        ))
+        // Exact boundary (now - 60s) -> fresh.
+        XCTAssertFalse(AntigravitySubscriptionService.isStaleSnapshot(
+            windows: [AntigravityUsage.Window(label: "w", usedPercent: 10, resetsAt: now.addingTimeInterval(-grace))],
+            groups: [],
+            now: now
+        ))
+        // 1 second past grace -> stale (window).
+        XCTAssertTrue(AntigravitySubscriptionService.isStaleSnapshot(
+            windows: [AntigravityUsage.Window(label: "w", usedPercent: 10, resetsAt: now.addingTimeInterval(-(grace + 1)))],
+            groups: [],
+            now: now
+        ))
+        // Stale fiveHour bucket on group even when windows carry no resetTime.
+        XCTAssertTrue(AntigravitySubscriptionService.isStaleSnapshot(
+            windows: [AntigravityUsage.Window(label: "w", usedPercent: 10, resetsAt: nil)],
+            groups: [AntigravityUsage.Group(
+                id: "gemini", name: "Gemini", models: [],
+                fiveHour: .init(remainingFraction: 0.5, resetsAt: now.addingTimeInterval(-120)),
+                weekly: .init(remainingFraction: 0.8, resetsAt: now.addingTimeInterval(5 * 86_400))
+            )],
+            now: now
+        ))
+        // Stale weekly bucket on group.
+        XCTAssertTrue(AntigravitySubscriptionService.isStaleSnapshot(
+            windows: [],
+            groups: [AntigravityUsage.Group(
+                id: "gemini", name: "Gemini", models: [],
+                fiveHour: .init(remainingFraction: 0.5, resetsAt: now.addingTimeInterval(3600)),
+                weekly: .init(remainingFraction: 0.8, resetsAt: now.addingTimeInterval(-120))
+            )],
+            now: now
+        ))
+    }
+
+    func testSkipsStaleLocalCandidateAndReturnsFreshSecondCandidate() async throws {
+        let recorder = CallRecorder()
+        let secondCliLine = "1238 /opt/homebrew/bin/agy serve"
+        let staleSummary = Self.summaryJSON(
+            fiveHourRemaining: 0.2,
+            fiveHourReset: Self.now.addingTimeInterval(-20 * 60),
+            weeklyRemaining: 0.85,
+            weeklyReset: Self.now.addingTimeInterval(5 * 86_400)
+        )
+        let freshSummary = Self.summaryJSON(
+            fiveHourRemaining: 0.9,
+            fiveHourReset: Self.now.addingTimeInterval(4 * 3600),
+            weeklyRemaining: 0.55,
+            weeklyReset: Self.now.addingTimeInterval(5 * 86_400)
+        )
+        let deps = Self.makeDeps(
+            ps: [Self.cliLine, secondCliLine].joined(separator: "\n"),
+            lsofByPid: [
+                "1237": "agy 1237 user 5u IPv4 0x1 0t0 TCP 127.0.0.1:60555 (LISTEN)\n",
+                "1238": "agy 1238 user 5u IPv4 0x2 0t0 TCP 127.0.0.1:60556 (LISTEN)\n",
+            ],
+            recorder: recorder
+        ) { port, tls, path in
+            guard tls else { return nil }
+            if path.contains("RetrieveUserQuotaSummary") {
+                if port == 60555 { return (200, staleSummary) }
+                if port == 60556 { return (200, freshSummary) }
+            }
+            return (200, "{}")
+        }
+
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+
+        XCTAssertEqual(usage.fetchedAt, Self.now)
+        XCTAssertEqual(usage.groups.first?.weekly?.usedPercent ?? -1, 45, accuracy: 0.001)
+        XCTAssertEqual(usage.groups.first?.fiveHour?.usedPercent ?? -1, 10, accuracy: 0.001)
+        XCTAssertEqual(usage.groups.first?.fiveHour?.resetsAt, Self.now.addingTimeInterval(4 * 3600))
+        XCTAssertTrue(recorder.calls.contains { $0.port == 60555 })
+        XCTAssertTrue(recorder.calls.contains { $0.port == 60556 })
+    }
+
+    func testSingleStaleLocalCandidateFallsBackToStaleSnapshotInsteadOfDisconnected() async throws {
+        let recorder = CallRecorder()
+        let staleSummary = Self.summaryJSON(
+            fiveHourRemaining: 0.3,
+            fiveHourReset: Self.now.addingTimeInterval(-3 * 60),
+            weeklyRemaining: 0.72,
+            weeklyReset: Self.now.addingTimeInterval(5 * 86_400)
+        )
+        let deps = Self.makeDeps(
+            ps: Self.cliLine,
+            lsofByPid: [
+                "1237": "agy 1237 user 5u IPv4 0x1 0t0 TCP 127.0.0.1:60555 (LISTEN)\n",
+            ],
+            recorder: recorder
+        ) { _, tls, path in
+            guard tls else { return nil }
+            if path.contains("RetrieveUserQuotaSummary") {
+                return (200, staleSummary)
+            }
+            return (200, "{}")
+        }
+
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+
+        XCTAssertEqual(usage.source, .local)
+        XCTAssertEqual(usage.fetchedAt, Self.now)
+        XCTAssertEqual(usage.groups.first?.fiveHour?.usedPercent ?? -1, 70, accuracy: 0.001)
+        XCTAssertEqual(usage.groups.first?.weekly?.usedPercent ?? -1, 28, accuracy: 0.001)
+        XCTAssertTrue(recorder.calls.allSatisfy { $0.port == 60555 })
+    }
+
+    func testResetWithinClockSkewGraceIsFreshAndDoesNotProbeSecondCandidate() async throws {
+        let recorder = CallRecorder()
+        let secondCliLine = "1238 /opt/homebrew/bin/agy serve"
+        let withinGraceSummary = Self.summaryJSON(
+            fiveHourRemaining: 0.4,
+            fiveHourReset: Self.now.addingTimeInterval(-30),
+            weeklyRemaining: 0.8,
+            weeklyReset: Self.now.addingTimeInterval(5 * 86_400)
+        )
+        let secondSummary = Self.summaryJSON(
+            fiveHourRemaining: 0.95,
+            fiveHourReset: Self.now.addingTimeInterval(4 * 3600),
+            weeklyRemaining: 0.5,
+            weeklyReset: Self.now.addingTimeInterval(5 * 86_400)
+        )
+        let deps = Self.makeDeps(
+            ps: [Self.cliLine, secondCliLine].joined(separator: "\n"),
+            lsofByPid: [
+                "1237": "agy 1237 user 5u IPv4 0x1 0t0 TCP 127.0.0.1:60555 (LISTEN)\n",
+                "1238": "agy 1238 user 5u IPv4 0x2 0t0 TCP 127.0.0.1:60556 (LISTEN)\n",
+            ],
+            recorder: recorder
+        ) { port, tls, path in
+            guard tls else { return nil }
+            if path.contains("RetrieveUserQuotaSummary") {
+                if port == 60555 { return (200, withinGraceSummary) }
+                if port == 60556 { return (200, secondSummary) }
+            }
+            return (200, "{}")
+        }
+
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+
+        XCTAssertEqual(usage.groups.first?.fiveHour?.usedPercent ?? -1, 60, accuracy: 0.001)
+        XCTAssertEqual(usage.groups.first?.weekly?.usedPercent ?? -1, 20, accuracy: 0.001)
+        XCTAssertTrue(recorder.calls.allSatisfy { $0.port == 60555 })
+        XCTAssertFalse(recorder.calls.contains { $0.port == 60556 })
+    }
+
+    func testMultipleStaleLocalCandidatesReturnsSnapshotWithNewerResetTime() async throws {
+        let recorder = CallRecorder()
+        let secondCliLine = "1238 /opt/homebrew/bin/agy serve"
+        let thirdCliLine = "1239 /opt/homebrew/bin/agy serve"
+        let oldestStale = Self.summaryJSON(
+            fiveHourRemaining: 0.1,
+            fiveHourReset: Self.now.addingTimeInterval(-30 * 60),
+            weeklyRemaining: 0.85,
+            weeklyReset: Self.now.addingTimeInterval(5 * 86_400)
+        )
+        let newestStale = Self.summaryJSON(
+            fiveHourRemaining: 0.5,
+            fiveHourReset: Self.now.addingTimeInterval(-5 * 60),
+            weeklyRemaining: 0.65,
+            weeklyReset: Self.now.addingTimeInterval(5 * 86_400)
+        )
+        let middleStale = Self.summaryJSON(
+            fiveHourRemaining: 0.25,
+            fiveHourReset: Self.now.addingTimeInterval(-15 * 60),
+            weeklyRemaining: 0.75,
+            weeklyReset: Self.now.addingTimeInterval(5 * 86_400)
+        )
+        let deps = Self.makeDeps(
+            ps: [Self.cliLine, secondCliLine, thirdCliLine].joined(separator: "\n"),
+            lsofByPid: [
+                "1237": "agy 1237 user 5u IPv4 0x1 0t0 TCP 127.0.0.1:60555 (LISTEN)\n",
+                "1238": "agy 1238 user 5u IPv4 0x2 0t0 TCP 127.0.0.1:60556 (LISTEN)\n",
+                "1239": "agy 1239 user 5u IPv4 0x3 0t0 TCP 127.0.0.1:60557 (LISTEN)\n",
+            ],
+            recorder: recorder
+        ) { port, tls, path in
+            guard tls else { return nil }
+            if path.contains("RetrieveUserQuotaSummary") {
+                if port == 60555 { return (200, oldestStale) }
+                if port == 60556 { return (200, newestStale) }
+                if port == 60557 { return (200, middleStale) }
+            }
+            return (200, "{}")
+        }
+
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+
+        XCTAssertEqual(usage.groups.first?.fiveHour?.usedPercent ?? -1, 50, accuracy: 0.001)
+        XCTAssertEqual(usage.groups.first?.weekly?.usedPercent ?? -1, 35, accuracy: 0.001)
+        XCTAssertEqual(usage.groups.first?.fiveHour?.resetsAt, Self.now.addingTimeInterval(-5 * 60))
+        XCTAssertTrue(recorder.calls.contains { $0.port == 60555 })
+        XCTAssertTrue(recorder.calls.contains { $0.port == 60556 })
+        XCTAssertTrue(recorder.calls.contains { $0.port == 60557 })
     }
 }
