@@ -33,6 +33,14 @@ const OUTSIDE_THIS_MAC_USD = 0.5
 const DEVICE_STALE_MS = 10 * MINUTE_MS
 /// The prompts a chat row carries for one session; the rest are only counted.
 const MAX_PROMPTS_PER_CHAT = 12
+/// Same-schedule early reset: usage must drop sharply from the week's peak and
+/// land near empty. Smaller dips (rounding, wobbles, cap increases) stay in the
+/// same week. A single stale reading that rebounds near the peak shortly after
+/// is ignored rather than splitting the week.
+const EARLY_RESET_MIN_DROP = 15
+const EARLY_RESET_MAX_AFTER_PCT = 10
+const STALE_BLIP_REBOUND_MS = 15 * MINUTE_MS
+const STALE_BLIP_REBOUND_MARGIN = 5
 
 export type LimitName = 'five_hour' | 'seven_day'
 export type Quality = 'exact' | 'measured' | 'lowerBound' | 'estimated' | 'unknown'
@@ -361,25 +369,46 @@ export function buildWeekWindows(readings: LimitReading[], events: LimitEvent[],
   obs.sort((a, b) => a.at - b.at)
 
   const weeks: WeekWindow[] = []
-  let lastPct: number | null = null
+  let peakPct: number | null = null
   let lastAt = Number.NEGATIVE_INFINITY
-  for (const o of obs) {
+  for (let i = 0; i < obs.length; i++) {
+    const o = obs[i]!
     const current = weeks[weeks.length - 1]
     if (!current) {
       weeks.push({ key: o.key, start: o.key - WEEK_MS, end: o.key, endReason: 'reset', startInferred: false })
-      lastPct = o.pct
+      peakPct = o.pct
       lastAt = o.at
       continue
     }
     if (o.key === current.key) {
-      // Same reset time, but usage fell: an early reset that kept the schedule.
-      // A one-point wobble is rounding, not a reset.
-      if (o.pct !== null && lastPct !== null && o.at < current.end && (lastPct - o.pct >= 2 || (o.pct === 0 && lastPct > 0))) {
+      // Same reset time, but usage dropped sharply from the week's peak and
+      // landed near empty: an early reset that kept the schedule.
+      if (
+        o.pct !== null
+        && peakPct !== null
+        && o.at < current.end
+        && peakPct - o.pct >= EARLY_RESET_MIN_DROP
+        && o.pct <= EARLY_RESET_MAX_AFTER_PCT
+      ) {
+        let staleBlip = false
+        for (let j = i + 1; j < obs.length; j++) {
+          const next = obs[j]!
+          if (next.key === o.key && next.pct !== null) {
+            if (next.at - o.at <= STALE_BLIP_REBOUND_MS && next.pct >= peakPct - STALE_BLIP_REBOUND_MARGIN) {
+              staleBlip = true
+            }
+            break
+          }
+        }
+        if (staleBlip) continue
         current.end = o.at
         current.endReason = 'early_reset'
         weeks.push({ key: o.key, start: o.at, end: o.key, endReason: 'reset', startInferred: false })
+        peakPct = o.pct
+        lastAt = o.at
+        continue
       }
-      if (o.pct !== null) lastPct = o.pct
+      if (o.pct !== null) peakPct = peakPct === null ? o.pct : Math.max(peakPct, o.pct)
       lastAt = o.at
       continue
     }
@@ -411,7 +440,7 @@ export function buildWeekWindows(readings: LimitReading[], events: LimitEvent[],
       weeks.push(...filler)
       weeks.push({ key: o.key, start: Math.max(o.key - WEEK_MS, current.end), end: o.key, endReason: 'reset', startInferred: false })
     }
-    lastPct = o.pct
+    peakPct = o.pct
     lastAt = o.at
   }
 
@@ -711,7 +740,8 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
       const beforeOk = before && (prevCallBefore === null || before.at >= prevCallBefore)
       const afterOk = after && (nextCallAfter === null || after.at <= nextCallAfter)
       if (beforeOk && afterOk) {
-        if (before.key === after.key) {
+        const resetAt = weekBoundaryBetween(weeks, before.at, after.at)
+        if (before.key === after.key && resetAt === null) {
           weekPct = Math.max(0, after.pct - before.pct)
           weekQuality = 'measured'
           weekFrom = before.pct
@@ -720,9 +750,9 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
         } else {
           // The week reset inside the session. After the reset the week
           // starts from 0; before it, the old week's last reading closes it.
-          const resetAt = weekBoundaryBetween(weeks, before.at, after.at)
+          const cutoff = resetAt ?? after.at
           const thisWeek = after.pct
-          const oldLast = lastReadingAtOrBefore(sevenDay.filter(o => o.key === before.key), resetAt ?? after.at)
+          const oldLast = lastReadingAtOrBefore(sevenDay.filter(o => o.key === before.key && o.at < cutoff), cutoff)
           const callsBeforeReset = resetAt === null ? null : prevBefore(callTimes, resetAt)
           const lastWeek = oldLast && (callsBeforeReset === null || oldLast.at >= callsBeforeReset)
             ? Math.max(0, oldLast.pct - before.pct)
@@ -731,7 +761,7 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
           weekQuality = 'measured'
           weekFrom = 0
           weekTo = after.pct
-          weekSplit = { thisWeek, lastWeek, resetAt: iso(resetAt ?? after.at) }
+          weekSplit = { thisWeek, lastWeek, resetAt: iso(cutoff) }
         }
       } else {
         const ratio = ratioForWeek(week)
