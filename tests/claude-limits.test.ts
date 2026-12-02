@@ -145,6 +145,75 @@ describe('weeks', () => {
     expect(buildWeekWindows(readings, [], t('2026-10-16T00:00:00Z')).some(w => w.endReason === 'early_reset')).toBe(false)
   })
 
+  it('ignores a 2.08% wobble and preserves fullWeekUSD and estimated weekPct', () => {
+    const readings = [
+      reading('2026-10-15T08:00:00Z', { week: [27.6, WEEK_RESET] }),
+      reading('2026-10-15T09:00:00Z', { week: [25.52, WEEK_RESET] }),
+      reading('2026-10-15T12:00:00Z', { week: [29, WEEK_RESET] }),
+    ]
+    const calls = [
+      call('2026-10-15T07:00:00Z', 500),
+      call('2026-10-15T11:00:00Z', 63),
+      call('2026-10-16T10:00:00Z', 40),
+    ]
+    expect(buildWeekWindows(readings, [], t('2026-10-16T12:00:00Z')).some(w => w.endReason === 'early_reset')).toBe(false)
+
+    const out = computeClaudeLimits(input({ now: '2026-10-16T12:00:00Z', readings, calls }))
+    expect(out.weeks.some(w => w.endReason === 'early_reset')).toBe(false)
+    expect(out.current.week!.spentUSD).toBe(603)
+    expect(out.current.week!.usedPct).toBe(29)
+    expect(out.current.week!.fullWeekUSD).toBeCloseTo(603 / 29 * 100)
+    const following = out.sessions.find(s => s.spentUSD === 40)!
+    expect(following.weekQuality).toBe('estimated')
+    expect(following.weekPct).toBe(2.1)
+  })
+
+  it('ignores small drops to zero', () => {
+    for (const startPct of [1.5, 1]) {
+      const readings = [
+        reading('2026-10-15T08:00:00Z', { week: [startPct, WEEK_RESET] }),
+        reading('2026-10-15T09:00:00Z', { week: [0, WEEK_RESET] }),
+      ]
+      expect(buildWeekWindows(readings, [], t('2026-10-16T00:00:00Z')).some(w => w.endReason === 'early_reset')).toBe(false)
+    }
+  })
+
+  it('ignores a large drop that does not land near empty', () => {
+    const readings = [
+      reading('2026-10-15T08:00:00Z', { week: [45, WEEK_RESET] }),
+      reading('2026-10-15T09:00:00Z', { week: [25, WEEK_RESET] }),
+    ]
+    expect(buildWeekWindows(readings, [], t('2026-10-16T00:00:00Z')).some(w => w.endReason === 'early_reset')).toBe(false)
+  })
+
+  it('ignores a single stale blip that rebounds quickly', () => {
+    const readings = [
+      reading('2026-10-15T08:00:00Z', { week: [45, WEEK_RESET] }),
+      reading('2026-10-15T09:00:00Z', { week: [3, WEEK_RESET] }),
+      reading('2026-10-15T09:02:00Z', { week: [46, WEEK_RESET] }),
+    ]
+    expect(buildWeekWindows(readings, [], t('2026-10-16T00:00:00Z')).some(w => w.endReason === 'early_reset')).toBe(false)
+  })
+
+  it('still splits on genuine same-schedule early resets (20 -> 0 and 50 -> 4 -> 6)', () => {
+    const dropToZero = buildWeekWindows([
+      reading('2026-10-15T08:00:00Z', { week: [20, WEEK_RESET] }),
+      reading('2026-10-16T08:00:00Z', { week: [0, WEEK_RESET] }),
+    ], [], t('2026-10-17T00:00:00Z'))
+    const zeroEarly = dropToZero.find(w => w.endReason === 'early_reset')!
+    expect(new Date(zeroEarly.end).toISOString()).toBe('2026-10-16T08:00:00.000Z')
+    expect(dropToZero.at(-1)!.start).toBe(t('2026-10-16T08:00:00Z'))
+
+    const clearedWithSmallUse = buildWeekWindows([
+      reading('2026-10-15T08:00:00Z', { week: [50, WEEK_RESET] }),
+      reading('2026-10-16T08:00:00Z', { week: [4, WEEK_RESET] }),
+      reading('2026-10-16T08:05:00Z', { week: [6, WEEK_RESET] }),
+    ], [], t('2026-10-17T00:00:00Z'))
+    const lowEarly = clearedWithSmallUse.find(w => w.endReason === 'early_reset')!
+    expect(new Date(lowEarly.end).toISOString()).toBe('2026-10-16T08:00:00.000Z')
+    expect(clearedWithSmallUse.at(-1)!.start).toBe(t('2026-10-16T08:00:00Z'))
+  })
+
   it('reports the current week and the three before it', () => {
     const out = computeClaudeLimits(input({
       now: '2026-10-15T00:00:00Z',
@@ -211,6 +280,26 @@ describe('week used per session', () => {
     const s = out.sessions.find(x => x.id === '2026-10-14T11:00:00.000Z')!
     expect(s.weekPct).toBe(5)
     expect(s.weekSplit).toEqual({ thisWeek: 5, lastWeek: 4, resetAt: PREV_WEEK_RESET })
+  })
+
+  it('splits a session when a same-key early reset happens inside it', () => {
+    const out = computeClaudeLimits(input({
+      now: '2026-10-15T12:00:00Z',
+      readings: [
+        reading('2026-10-15T05:50:00Z', { week: [40, WEEK_RESET] }),
+        reading('2026-10-15T07:55:00Z', { five: [50, '2026-10-15T11:00:00Z'], week: [45, WEEK_RESET] }),
+        reading('2026-10-15T08:30:00Z', { five: [60, '2026-10-15T11:00:00Z'], week: [0, WEEK_RESET] }),
+        reading('2026-10-15T10:30:00Z', { five: [90, '2026-10-15T11:00:00Z'], week: [6, WEEK_RESET] }),
+      ],
+      calls: [call('2026-10-15T06:30:00Z', 40), call('2026-10-15T07:50:00Z', 10), call('2026-10-15T10:20:00Z', 40)],
+    }))
+    const s = out.sessions.find(x => x.id === '2026-10-15T11:00:00.000Z')!
+    expect(s.weekPct).toBe(6)
+    expect(s.weekQuality).toBe('measured')
+    expect(s.weekSplit).toEqual({ thisWeek: 6, lastWeek: 5, resetAt: '2026-10-15T08:30:00.000Z' })
+    expect(out.weeks[0]!.sessions.map(x => x.weekPct)).toEqual([6])
+    expect(out.weeks[1]!.endReason).toBe('early_reset')
+    expect(out.weeks[1]!.sessions.map(x => x.weekPct)).toEqual([5])
   })
 })
 

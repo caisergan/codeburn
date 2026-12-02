@@ -87,6 +87,10 @@ enum AntigravitySubscriptionService {
     private static let summaryPath = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
     private static let statusPath = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
     private static let localTimeoutSeconds: TimeInterval = 3
+    /// Clock-skew grace when checking whether a probed snapshot's reset times
+    /// have already expired. Reset timestamps earlier than
+    /// `now - staleResetGraceSeconds` mark the snapshot as stale.
+    static let staleResetGraceSeconds: TimeInterval = 60
 
     enum FetchError: Error, LocalizedError {
         /// No running language server answered any port probe. This is the
@@ -496,22 +500,91 @@ enum AntigravitySubscriptionService {
         }
     }
 
+    private static func resetDates(
+        windows: [AntigravityUsage.Window],
+        groups: [AntigravityUsage.Group]
+    ) -> [Date] {
+        var dates: [Date] = []
+        dates.reserveCapacity(windows.count + groups.count * 2)
+        for window in windows {
+            if let resetsAt = window.resetsAt { dates.append(resetsAt) }
+        }
+        for group in groups {
+            if let resetsAt = group.fiveHour?.resetsAt { dates.append(resetsAt) }
+            if let resetsAt = group.weekly?.resetsAt { dates.append(resetsAt) }
+        }
+        return dates
+    }
+
+    /// An older idle language server can answer HTTP 200 with a cached snapshot
+    /// whose window already rolled over. Any reset time earlier than
+    /// `now - staleResetGraceSeconds` marks the snapshot stale so `refresh`
+    /// keeps probing other local servers for a fresh snapshot. Snapshots with
+    /// no reset timestamps are treated as fresh.
+    static func isStaleSnapshot(
+        windows: [AntigravityUsage.Window],
+        groups: [AntigravityUsage.Group],
+        now: Date
+    ) -> Bool {
+        let cutoff = now.addingTimeInterval(-staleResetGraceSeconds)
+        return resetDates(windows: windows, groups: groups).contains { $0 < cutoff }
+    }
+
+    /// Freshness rank for comparing multiple stale fallback snapshots when no
+    /// fresh local server answers. Prefer the snapshot whose stalest reset is
+    /// most recent (so two snapshots sharing a future weekly reset still pick
+    /// the newer expired 5h window), breaking ties by latest reset.
+    private static func staleFreshnessRank(
+        windows: [AntigravityUsage.Window],
+        groups: [AntigravityUsage.Group]
+    ) -> (earliest: Date, latest: Date)? {
+        let dates = resetDates(windows: windows, groups: groups)
+        guard let earliest = dates.min(), let latest = dates.max() else { return nil }
+        return (earliest: earliest, latest: latest)
+    }
+
+    private static func isFresherStaleRank(
+        _ candidate: (earliest: Date, latest: Date),
+        than current: (earliest: Date, latest: Date)
+    ) -> Bool {
+        if candidate.earliest != current.earliest {
+            return candidate.earliest > current.earliest
+        }
+        return candidate.latest > current.latest
+    }
+
     static func refresh(deps: Deps = .live) async throws -> AntigravityUsage {
         do {
             let candidates = try await discoverCandidates(deps: deps)
             if candidates.isEmpty { return try await remoteOrDisconnected(deps: deps) }
+            let now = deps.now()
+            var staleFallback: (usage: AntigravityUsage, rank: (earliest: Date, latest: Date))?
             for candidate in candidates {
                 var ports = await listeningPorts(deps: deps, pid: candidate.pid)
                 if let extPort = candidate.extPort, !ports.contains(extPort) {
                     ports.append(extPort)
                 }
                 for port in ports {
-                    if let found = await probePort(deps: deps, port: port, csrf: candidate.csrf) {
-                        let windows = found.windows.sorted { $0.usedPercent > $1.usedPercent }
-                        return AntigravityUsage(details: windows, plan: found.plan, fetchedAt: deps.now(), groups: found.groups)
+                    guard let found = await probePort(deps: deps, port: port, csrf: candidate.csrf) else { continue }
+                    let windows = found.windows.sorted { $0.usedPercent > $1.usedPercent }
+                    let usage = AntigravityUsage(details: windows, plan: found.plan, fetchedAt: now, groups: found.groups)
+                    if !isStaleSnapshot(windows: windows, groups: found.groups, now: now) {
+                        return usage
+                    }
+                    if let rank = staleFreshnessRank(windows: windows, groups: found.groups) {
+                        if let existing = staleFallback {
+                            if isFresherStaleRank(rank, than: existing.rank) {
+                                staleFallback = (usage: usage, rank: rank)
+                            }
+                        } else {
+                            staleFallback = (usage: usage, rank: rank)
+                        }
+                    } else if staleFallback == nil {
+                        staleFallback = (usage: usage, rank: (.distantPast, .distantPast))
                     }
                 }
             }
+            if let staleFallback { return staleFallback.usage }
             return try await remoteOrDisconnected(deps: deps)
         } catch let error as FetchError {
             throw error
