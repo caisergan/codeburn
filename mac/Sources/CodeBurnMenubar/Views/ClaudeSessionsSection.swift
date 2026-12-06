@@ -762,7 +762,7 @@ struct ClaudeSessionsList: View {
     var body: some View {
         let sessions = report.sessions
         let shown = Set((showAll ? sessions : Array(sessions.prefix(Self.collapsedCount))).map(\.id))
-        let resets = weekResets(in: sessions)
+        let resets = Self.weekResets(in: sessions, weeks: report.weeks, generatedAt: report.generatedAt)
         let days = ClaudeSessionDay.days(sessions)
         let carried = Set(days.compactMap { $0.carryOver?.session.id })
 
@@ -866,7 +866,7 @@ struct ClaudeSessionsList: View {
     private var stripBlocks: [ClaudeWeekStrip.Block] {
         guard let week = report.current.week else { return [] }
         let sessions: [ClaudeLimitsReport.WeekSession] = week.sessions ?? report.sessions
-            .filter { $0.start >= week.start }
+            .filter { $0.start >= week.start || ($0.weekSplit != nil && $0.end > week.start) }
             .reversed()
             .map { .init(id: $0.id, start: $0.start, end: $0.end, running: $0.running, spentUSD: $0.spentUSD, weekPct: $0.weekPct, weekQuality: $0.weekQuality) }
         return sessions.compactMap { session in
@@ -902,13 +902,29 @@ struct ClaudeSessionsList: View {
     }
 
     /// The weekly resets inside the list, keyed by the id of the row the
-    /// divider sits above: the newest session that started before the reset
-    /// (rows are newest first).
-    private func weekResets(in sessions: [ClaudeLimitsReport.Session]) -> [String: Date] {
+    /// divider sits above: the newest session that belongs strictly before the
+    /// reset (rows are newest first). A session that straddles the reset and
+    /// carries a share of the new week stays above the divider so its displayed
+    /// `+N%` lines up with the week strip.
+    static func weekResets(
+        in sessions: [ClaudeLimitsReport.Session],
+        weeks: [ClaudeLimitsReport.Week],
+        generatedAt: Date
+    ) -> [String: Date] {
         var out: [String: Date] = [:]
-        for start in report.weeks.map(\.start) where start <= report.generatedAt {
-            guard let row = sessions.first(where: { $0.start < start }) else { continue }
-            out[row.id] = start
+        for week in weeks where week.start <= generatedAt {
+            let inWeek = Set((week.sessions ?? []).map(\.id))
+            guard let row = sessions.first(where: { session in
+                guard session.start < week.start else { return false }
+                if inWeek.contains(session.id) { return false }
+                if let split = session.weekSplit, session.end > week.start, split.resetAt >= week.start {
+                    return false
+                }
+                return true
+            }) else { continue }
+            if out[row.id] == nil {
+                out[row.id] = week.start
+            }
         }
         return out
     }
@@ -1418,11 +1434,12 @@ private struct ClaudeSessionDetail: View {
     private var notes: [String] {
         var out = (session.deviceNotes ?? []).filter { $0.kind == .otherAccount }.map(deviceNoteText)
         guard let split = session.weekSplit else { return out }
+        let splitQuality: ClaudeLimitsReport.Quality = session.weekQuality.isKnown ? session.weekQuality : .measured
         out.append(L(
             "The week reset at %1$@: %2$@ this week, %3$@ last week",
             ClaudeSessionFormat.clock(split.resetAt),
-            ClaudeSessionFormat.percent(split.thisWeek, split.thisWeek == nil ? .unknown : .measured, signed: true),
-            ClaudeSessionFormat.percent(split.lastWeek, split.lastWeek == nil ? .unknown : .measured, signed: true)
+            ClaudeSessionFormat.percent(split.thisWeek, split.thisWeek == nil ? .unknown : splitQuality, signed: true),
+            ClaudeSessionFormat.percent(split.lastWeek, split.lastWeek == nil ? .unknown : splitQuality, signed: true)
         ))
         return out
     }
