@@ -142,4 +142,71 @@ describe('computeAntigravityLimits', () => {
     expect(bare.groups.map(g => g.id)).toEqual(['gemini', '3p'])
     expect(bare.groups[0]!.report.sessions[0]!.spentUSD).toBe(10)
   })
+
+  it('keeps the first session after a moved weekly reset inside the new week despite stale local polls', () => {
+    // Reproduces an Antigravity early weekly reset at 21:51:20Z (shifted 1m to
+    // 21:50:00Z) where stale local snapshots kept reporting the old week until
+    // 21:53:46Z and bounced back at 22:01:47Z, while back-to-back calls across
+    // 02:50Z left the first session unbracketed on the right.
+    const movedReadings = [
+      readingOf(line('2026-12-03T17:22:00Z', [
+        { id: 'gemini', five: [10, '2026-12-03T22:17:14Z'], week: [10, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-05T21:49:47Z', [
+        { id: 'gemini', five: [10.63, '2026-12-06T00:17:14Z'], week: [57.58, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-05T21:51:46Z', [
+        { id: 'gemini', five: [10.63, '2026-12-06T00:17:14Z'], week: [57.58, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-05T21:53:46Z', [
+        { id: 'gemini', five: [10.63, '2026-12-06T00:17:14Z'], week: [57.58, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-05T21:55:46Z', [
+        { id: 'gemini', five: [0.29, '2026-12-06T02:51:20Z'], week: [0.07, '2026-12-12T21:51:20Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-05T22:01:47Z', [
+        { id: 'gemini', five: [11.66, '2026-12-06T00:17:14Z'], week: [57.21, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-06T02:51:07Z', [
+        { id: 'gemini', five: [41.25, '2026-12-06T02:51:20Z'], week: [10.58, '2026-12-12T21:51:20Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-06T07:51:08Z', [
+        { id: 'gemini', five: [31.44, '2026-12-06T07:51:20Z'], week: [17.74, '2026-12-12T21:51:20Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-06T12:51:02Z', [
+        { id: 'gemini', five: [31.15, '2026-12-06T12:51:20Z'], week: [26.09, '2026-12-12T21:51:20Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-06T13:44:19Z', [
+        { id: 'gemini', five: [10.2, '2026-12-06T17:51:20Z'], week: [29.12, '2026-12-12T21:51:20Z'] },
+      ], 'Google AI Ultra')),
+    ]
+    const movedCalls = [
+      call('2026-12-04T10:00:00Z', 1000),
+      call('2026-12-05T21:49:39Z', 15),
+      call('2026-12-05T21:50:10Z', 3),
+      call('2026-12-06T02:49:12Z', 128),
+      call('2026-12-06T02:50:12Z', 87),
+      call('2026-12-06T07:51:11Z', 143),
+      call('2026-12-06T12:54:40Z', 32),
+    ]
+    const report = computeAntigravityLimits({
+      now: t('2026-12-06T13:45:00Z'),
+      readings: movedReadings,
+      failures: [],
+      calls: movedCalls,
+    }).groups.find(g => g.id === 'gemini')!.report
+
+    expect(report.current.week?.start).toBe('2026-12-05T21:50:00.000Z')
+    expect(report.current.week?.usedPct).toBe(29.12)
+    expect(report.current.week?.sessions.map(s => s.id)).toEqual([
+      '2026-12-06T02:50:00.000Z',
+      '2026-12-06T07:50:00.000Z',
+      '2026-12-06T12:50:00.000Z',
+      '2026-12-06T17:50:00.000Z',
+    ])
+    const first = report.sessions.find(s => s.id === '2026-12-06T02:50:00.000Z')!
+    // Estimated from the new week's ratio (~29.12 / $393 = 0.074%/$, $131 -> ~9.7%),
+    // not the previous week's ratio (~57.58 / $1015 = 0.057%/$, ~7.4%).
+    expect(first.weekPct).toBeCloseTo(9.7, 0)
+  })
 })
