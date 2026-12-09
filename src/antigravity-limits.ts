@@ -43,6 +43,11 @@ export const ANTIGRAVITY_LOOKBACK_MS = (WEEK_LIST_COUNT + 1) * WEEK_MS + 24 * 60
 /// always falls inside it.
 const STEP_MS = MINUTE_MS
 const RESET_LEAD_MS = MINUTE_MS
+/// Antigravity's server occasionally jitters a live window's reset timestamp
+/// by a few seconds (measured 2026-12-01..03: 2–3 s). With 1-minute keys, a
+/// nudge across `:30` would split one window in two; snap readings within this
+/// tolerance to the first reset seen for that window.
+const RESET_JITTER_MS = 30 * 1000
 
 /// An unused bucket reads full with a reset that keeps sliding to "now + the
 /// window"; such a reading names a window nobody started.
@@ -217,18 +222,24 @@ function knownGroups(readings: AntigravityReading[]): GroupInfo[] {
   ]
 }
 
-function shift(reading: WindowReading | undefined): WindowReading | undefined {
-  return reading ? { pct: reading.pct, resetsAt: reading.resetsAt - RESET_LEAD_MS } : undefined
+function stabilizeAndShift(reading: WindowReading | undefined, anchors: number[]): WindowReading | undefined {
+  if (!reading) return undefined
+  const match = anchors.find(a => Math.abs(reading.resetsAt - a) <= RESET_JITTER_MS)
+  const resetsAt = match ?? reading.resetsAt
+  if (match === undefined) anchors.push(resetsAt)
+  return { pct: reading.pct, resetsAt: resetsAt - RESET_LEAD_MS }
 }
 
 /// One group's readings in the shape the Claude math takes.
 function groupReadings(readings: AntigravityReading[], id: string): LimitReading[] {
   const out: LimitReading[] = []
+  const fiveHourAnchors: number[] = []
+  const sevenDayAnchors: number[] = []
   for (const r of readings) {
     const g = r.groups.find(x => x.id === id)
     if (!g) continue
-    const fiveHour = shift(g.fiveHour)
-    const sevenDay = shift(g.sevenDay)
+    const fiveHour = stabilizeAndShift(g.fiveHour, fiveHourAnchors)
+    const sevenDay = stabilizeAndShift(g.sevenDay, sevenDayAnchors)
     out.push({
       at: r.at,
       ...(r.plan ? { plan: r.plan } : {}),

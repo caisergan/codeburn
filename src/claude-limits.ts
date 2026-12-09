@@ -364,6 +364,10 @@ type WeekWindow = {
   end: number
   endReason: WeekEndReason
   startInferred: boolean
+  /// True when the window's start was clipped to an observed reading rather
+  /// than its nominal `key - WEEK_MS` start (same-schedule early reset or a
+  /// moved schedule whose nominal start fell before the old week ended).
+  startTruncated?: boolean
 }
 
 /// Weekly windows from the `seven_day` reset times in readings, oldest first.
@@ -414,13 +418,13 @@ export function buildWeekWindows(readings: LimitReading[], events: LimitEvent[],
         if (staleBlip) continue
         current.end = o.at
         current.endReason = 'early_reset'
-        weeks.push({ key: o.key, start: o.at, end: o.key, endReason: 'reset', startInferred: false })
+        weeks.push({ key: o.key, start: o.at, end: o.key, endReason: 'reset', startInferred: false, startTruncated: true })
         peakPct = o.pct
         firstAt = o.at
         lastAt = o.at
         continue
       }
-      if (o.pct !== null) peakPct = peakPct === null ? o.pct : Math.max(peakPct, o.pct)
+      if (o.pct !== null && (peakPct === null || o.pct > peakPct)) peakPct = o.pct
       lastAt = o.at
       continue
     }
@@ -433,10 +437,18 @@ export function buildWeekWindows(readings: LimitReading[], events: LimitEvent[],
       // is known is this reading.
       const nominal = o.key - WEEK_MS
       const nominalAfterOld = nominal > lastAt || (firstAt < nominal && lastAt - nominal <= MOVED_NOMINAL_SLACK_MS)
-      const cut = nominalAfterOld && nominal <= o.at && nominal > current.start ? nominal : o.at
+      const useNominal = nominalAfterOld && nominal <= o.at && nominal > current.start
+      const cut = useNominal ? nominal : o.at
       current.end = cut
       current.endReason = 'moved'
-      weeks.push({ key: o.key, start: cut, end: o.key, endReason: 'reset', startInferred: false })
+      weeks.push({
+        key: o.key,
+        start: cut,
+        end: o.key,
+        endReason: 'reset',
+        startInferred: false,
+        ...(useNominal ? {} : { startTruncated: true }),
+      })
     } else {
       // A gap of whole weeks with no readings: step back seven days at a time.
       let start = o.key - WEEK_MS
@@ -709,15 +721,24 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
   // Weeks first: the per-session estimates fall back to the week's ratio.
   const weekOuts = weeks.map(w => computeWeek(w, readings, events, calls, ctx))
   // Week points per dollar, from the week's highest reading and the spend up
-  // to that reading (spend after the last reading has not shown up in it yet).
+  // to that reading (spend after the reading has not shown up in it yet).
   const weekRatios = weeks.map((w, i) => {
     const out = weekOuts[i]!
     if (out.usedPct === null || out.usedPct < 1) return null
-    const cutoff = out.ranOutAt
-      ? Date.parse(out.ranOutAt) + 1
-      : Math.max(...readings.filter(r => r.sevenDay && windowKey(r.sevenDay.resetsAt, step) === w.key && r.at >= w.start && r.at < w.end).map(r => r.at)) + 1
-    const spent = spendIn(calls, w.start, Math.min(cutoff, w.end)).spentUSD
-    return spent > 0 ? out.usedPct / spent : null
+    const inWeek = readings.filter(r => r.sevenDay && windowKey(r.sevenDay.resetsAt, step) === w.key && r.at >= w.start && r.at < w.end)
+    if (out.ranOutAt) {
+      const ranOutAt = Date.parse(out.ranOutAt)
+      const first = inWeek[0]
+      if (w.startTruncated && first && first.at === w.start && first.sevenDay!.pct > 0) {
+        const deltaPct = 100 - first.sevenDay!.pct
+        const spent = spendIn(calls, Math.min(first.at + 1, ranOutAt + 1), Math.min(ranOutAt + 1, w.end)).spentUSD
+        return deltaPct >= 1 && spent > 0 ? deltaPct / spent : null
+      }
+      const spent = spendIn(calls, w.start, Math.min(ranOutAt + 1, w.end)).spentUSD
+      return spent > 0 ? out.usedPct / spent : null
+    }
+    const sample = weekMeasuredSample(w, inWeek, calls, Math.min(w.end, now))
+    return sample && sample.pct >= 1 && sample.spentUSD > 0 ? sample.pct / sample.spentUSD : null
   })
   const ratioForWeek = (w: WeekWindow | undefined): number | null => {
     if (!w) return null
@@ -741,11 +762,17 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
     // 5-hour use.
     let fiveHourPct: number | null = null
     let fiveHourQuality: Quality = 'unknown'
+    let peakFiveAt: number | null = null
     if (ranOutEvent) {
       fiveHourPct = 100
       fiveHourQuality = 'exact'
     } else if (sessionReadings.length > 0) {
-      fiveHourPct = Math.max(...sessionReadings.map(r => r.fiveHour!.pct))
+      let peak = sessionReadings[0]!
+      for (const r of sessionReadings) {
+        if (r.fiveHour!.pct >= peak.fiveHour!.pct) peak = r
+      }
+      fiveHourPct = peak.fiveHour!.pct
+      peakFiveAt = peak.at
       const lastReadingAt = sessionReadings[sessionReadings.length - 1]!.at
       fiveHourQuality = spend.last === null || lastReadingAt >= spend.last ? 'measured' : 'lowerBound'
     }
@@ -856,9 +883,12 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
         const approximate = slotStraddles(ctx.slots, weekRanOut.at)
         ranOut = { limit: 'seven_day', at: iso(weekRanOut.at), spentUSD: spendIn(calls, window.start, weekRanOut.at + 1).spentUSD, ...(approximate ? { approximate } : {}) }
       }
-      if (fiveHourPct !== null && fiveHourPct >= MIN_FIVE_HOUR_PCT_FOR_VALUE && spend.spentUSD > 0) {
-        fullSessionUSD = spend.spentUSD / fiveHourPct * 100
-        fullSessionQuality = 'estimated'
+      if (fiveHourPct !== null && fiveHourPct >= MIN_FIVE_HOUR_PCT_FOR_VALUE && peakFiveAt !== null) {
+        const measuredSpent = spendIn(calls, window.start, Math.min(peakFiveAt + 1, Math.min(window.end, now))).spentUSD
+        if (measuredSpent > 0) {
+          fullSessionUSD = measuredSpent / fiveHourPct * 100
+          fullSessionQuality = 'estimated'
+        }
       }
     }
     const deviceNotes = notesFor(ctx, window.start, window.end, running)
@@ -991,14 +1021,34 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
     .map(c => c.out)
     .reverse()
 
-  const weekList: WeekOut[] = []
-  for (let i = currentWeekIndex >= 0 ? currentWeekIndex : weeks.length - 1; i >= 0 && weekList.length < WEEK_LIST_COUNT; i--) {
+  const weekEntries: Array<{ w: WeekWindow; out: WeekOut }> = []
+  for (let i = currentWeekIndex >= 0 ? currentWeekIndex : weeks.length - 1; i >= 0 && weekEntries.length < WEEK_LIST_COUNT; i--) {
     const w = weeks[i]!
     if (w.start > now) continue
-    weekList.push(weekOuts[i]!)
+    weekEntries.push({ w, out: weekOuts[i]! })
+  }
+  const weekList = weekEntries.map(e => e.out)
+
+  const weekPlan = (w: WeekWindow): string | undefined => {
+    let plan: string | undefined
+    for (const r of readings) {
+      if (r.at >= w.end) break
+      if (r.at >= w.start && r.sevenDay && windowKey(r.sevenDay.resetsAt, step) === w.key && r.plan) {
+        plan = r.plan
+      }
+    }
+    return plan
   }
 
-  const fullWeeks = weekList.filter(w => !w.running && w.fullWeekUSD !== undefined)
+  const fullWeeks = weekEntries
+    .filter(e => !e.out.running && e.out.fullWeekUSD !== undefined)
+    .filter(e => restartedAt === null || e.w.end > restartedAt)
+    .filter(e => {
+      if (currentPlan === undefined) return true
+      const plan = weekPlan(e.w)
+      return plan === undefined || plan === currentPlan
+    })
+    .map(e => e.out)
   const fullWeekAverage = {
     usd: fullWeeks.length > 0 ? fullWeeks.reduce((s, w) => s + w.fullWeekUSD!, 0) / fullWeeks.length : null,
     basis: fullWeeks.length,
@@ -1102,6 +1152,34 @@ function peerPart(peerSpentUSD: number): { peerSpentUSD?: number } {
   return peerSpentUSD > 0 ? { peerSpentUSD } : {}
 }
 
+/// Pair a week's measured percent with the spend that actually produced it,
+/// excluding unmeasured calls after the reading and (when a window's start was
+/// clipped to a non-empty first reading) any baseline usage present at start.
+function weekMeasuredSample(
+  w: WeekWindow,
+  inWeek: LimitReading[],
+  calls: LimitCall[],
+  to: number,
+): { peak: LimitReading; spentUSD: number; pct: number } | null {
+  if (inWeek.length === 0) return null
+  // Latest reading at the week's highest percent: immune to trailing downward
+  // blips while avoiding downward rounding-bin bias on whole-percent plateaus.
+  let peak = inWeek[0]!
+  for (const r of inWeek) {
+    if (r.sevenDay!.pct >= peak.sevenDay!.pct) peak = r
+  }
+  const peakCutoff = Math.min(peak.at + 1, to)
+  const first = inWeek[0]!
+  if (w.startTruncated && first.at === w.start && first.sevenDay!.pct > 0) {
+    const deltaPct = peak.sevenDay!.pct - first.sevenDay!.pct
+    const deltaStart = Math.min(first.at + 1, peakCutoff)
+    const spentUSD = spendIn(calls, deltaStart, peakCutoff).spentUSD
+    return { peak, spentUSD, pct: deltaPct }
+  }
+  const spentUSD = spendIn(calls, w.start, peakCutoff).spentUSD
+  return { peak, spentUSD, pct: peak.sevenDay!.pct }
+}
+
 function computeWeek(w: WeekWindow, readings: LimitReading[], events: LimitEvent[], calls: LimitCall[], ctx: PeerContext): WeekOut {
   const now = ctx.now
   const running = w.start <= now && now < w.end
@@ -1117,17 +1195,25 @@ function computeWeek(w: WeekWindow, readings: LimitReading[], events: LimitEvent
   if (ranOut) {
     usedPct = 100
     usedQuality = 'exact'
-    fullWeekUSD = spendIn(calls, w.start, ranOut.at + 1).spentUSD
-    fullWeekQuality = slotStraddles(ctx.slots, ranOut.at) ? 'estimated' : 'exact'
+    const first = inWeek[0]
+    if (w.startTruncated && first && first.at === w.start && first.sevenDay!.pct > 0) {
+      const deltaPct = 100 - first.sevenDay!.pct
+      const deltaSpend = spendIn(calls, Math.min(first.at + 1, ranOut.at + 1), ranOut.at + 1).spentUSD
+      if (deltaPct >= MIN_WEEK_PCT_FOR_VALUE && deltaSpend > 0) {
+        fullWeekUSD = deltaSpend / deltaPct * 100
+        fullWeekQuality = 'estimated'
+      }
+    } else {
+      fullWeekUSD = spendIn(calls, w.start, ranOut.at + 1).spentUSD
+      fullWeekQuality = slotStraddles(ctx.slots, ranOut.at) ? 'estimated' : 'exact'
+    }
   } else if (inWeek.length > 0) {
-    usedPct = Math.max(...inWeek.map(r => r.sevenDay!.pct))
+    const sample = weekMeasuredSample(w, inWeek, calls, to)!
+    usedPct = sample.peak.sevenDay!.pct
     const last = inWeek[inWeek.length - 1]!
     usedQuality = spend.last === null || last.at >= spend.last ? 'measured' : 'lowerBound'
-    // A week cut short by a moved schedule or an early reset is not a full
-    // week's worth of limit: Anthropic changes limits when it moves them.
-    const cutShort = w.endReason === 'moved' || w.endReason === 'early_reset'
-    if (usedPct >= MIN_WEEK_PCT_FOR_VALUE && spend.spentUSD > 0 && !cutShort) {
-      fullWeekUSD = spend.spentUSD / usedPct * 100
+    if (sample.pct >= MIN_WEEK_PCT_FOR_VALUE && sample.spentUSD > 0) {
+      fullWeekUSD = sample.spentUSD / sample.pct * 100
       fullWeekQuality = 'estimated'
     }
   }

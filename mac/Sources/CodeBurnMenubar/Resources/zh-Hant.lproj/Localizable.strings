@@ -742,8 +742,9 @@
 "Claude session" = "Claude 會話";
 "Claude session: %@" = "Claude 會話：%@";
 "Current session (5h)" = "目前會話（5 小時）";
-"Cut short when Anthropic moved the weekly reset, so it has no full-week value" = "Anthropic 調整了每週重置時間，本週被截短，因此沒有整週價值";
 "Days" = "天";
+"Ended early when the weekly limit reset" = "每週限額提前重置，本週提前結束";
+"Ended early when the weekly reset moved" = "每週重置時間變更，本週提前結束";
 "Full week" = "整週";
 "Hours" = "小時";
 "Keep Claude session numbers live while Claude is working" = "Claude 工作時保持會話資料即時更新";

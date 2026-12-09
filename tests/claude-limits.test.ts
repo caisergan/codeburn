@@ -201,7 +201,8 @@ describe('weeks', () => {
     expect(out.weeks.some(w => w.endReason === 'early_reset')).toBe(false)
     expect(out.current.week!.spentUSD).toBe(603)
     expect(out.current.week!.usedPct).toBe(29)
-    expect(out.current.week!.fullWeekUSD).toBeCloseTo(603 / 29 * 100)
+    // Only the $563 spent up to the 12:00 reading was measured by the 29% reading.
+    expect(out.current.week!.fullWeekUSD).toBeCloseTo(563 / 29 * 100)
     const following = out.sessions.find(s => s.spentUSD === 40)!
     expect(following.weekQuality).toBe('estimated')
     expect(following.weekPct).toBe(2.1)
@@ -265,6 +266,65 @@ describe('weeks', () => {
     expect(out.weeks[0]!.fullWeekUSD).toBeCloseTo(1250)
     expect(out.weeks[2]!.spentUSD).toBe(50)
     expect(out.weeks[2]!.usedQuality).toBe('unknown')
+  })
+
+  it('estimates fullWeekUSD for cut-short weeks using spend matched to the peak reading', () => {
+    const out = computeClaudeLimits(input({
+      now: '2026-10-18T12:00:00Z',
+      readings: [
+        reading('2026-10-15T08:00:00Z', { week: [40, WEEK_RESET] }),
+        // Trailing downward wobble after additional spend: peak remains 40% at 08:00.
+        reading('2026-10-15T10:00:00Z', { week: [38, WEEK_RESET] }),
+        // Same-schedule early reset caught after 4% had already been used.
+        reading('2026-10-16T08:00:00Z', { week: [4, WEEK_RESET] }),
+        reading('2026-10-17T08:00:00Z', { week: [24, WEEK_RESET] }),
+      ],
+      calls: [
+        call('2026-10-15T07:00:00Z', 600),
+        call('2026-10-15T09:00:00Z', 100),
+        call('2026-10-15T15:00:00Z', 200),
+        // Spend inside the post-reset truncated window: $300 raises 4% -> 24% (+20%).
+        call('2026-10-16T12:00:00Z', 300),
+        // Unmeasured spend after the last reading should not inflate fullWeekUSD.
+        call('2026-10-18T10:00:00Z', 150),
+      ],
+    }))
+    const [current, previous] = out.weeks
+    expect(previous!.endReason).toBe('early_reset')
+    expect(previous!.spentUSD).toBe(900)
+    expect(previous!.usedPct).toBe(40)
+    expect(previous!.usedQuality).toBe('lowerBound')
+    // Paired with the $600 spent by the 08:00 peak reading, not $700 or $900.
+    expect(previous!.fullWeekUSD).toBeCloseTo(1500)
+    expect(previous!.fullWeekQuality).toBe('estimated')
+
+    expect(current!.running).toBe(true)
+    expect(current!.spentUSD).toBe(450)
+    expect(current!.usedPct).toBe(24)
+    expect(current!.usedQuality).toBe('lowerBound')
+    // Truncated start at 4% -> 24% (+20%) for $300 measured spend => $1,500.
+    expect(current!.fullWeekUSD).toBeCloseTo(1500)
+    expect(current!.fullWeekQuality).toBe('estimated')
+    expect(out.fullWeekAverage).toEqual({ usd: 1500, basis: 1 })
+  })
+
+  it('excludes unmeasured post-reading spend from fullSessionUSD', () => {
+    const out = computeClaudeLimits(input({
+      now: '2026-10-15T08:00:00Z',
+      readings: [
+        reading('2026-10-15T03:00:00Z', { five: [25, '2026-10-15T07:00:00Z'], week: [5, WEEK_RESET] }),
+      ],
+      calls: [
+        call('2026-10-15T02:30:00Z', 50),
+        call('2026-10-15T06:00:00Z', 100),
+      ],
+    }))
+    const s = out.sessions[0]!
+    expect(s.spentUSD).toBe(150)
+    expect(s.fiveHourPct).toBe(25)
+    expect(s.fiveHourQuality).toBe('lowerBound')
+    expect(s.fullSessionUSD).toBeCloseTo(200)
+    expect(s.fullSessionQuality).toBe('estimated')
   })
 })
 

@@ -746,8 +746,9 @@
 "Claude session" = "Session Claude";
 "Claude session: %@" = "Session Claude : %@";
 "Current session (5h)" = "Session en cours (5 h)";
-"Cut short when Anthropic moved the weekly reset, so it has no full-week value" = "Écourtée quand Anthropic a déplacé la réinitialisation hebdomadaire : pas de valeur de semaine complète";
 "Days" = "Jours";
+"Ended early when the weekly limit reset" = "Terminée tôt lors de la réinitialisation de la limite hebdomadaire";
+"Ended early when the weekly reset moved" = "Terminée tôt lors du déplacement de la réinitialisation hebdomadaire";
 "Full week" = "Sem. pleine";
 "Hours" = "Heures";
 "Keep Claude session numbers live while Claude is working" = "Garder les chiffres de session Claude à jour pendant que Claude travaille";
