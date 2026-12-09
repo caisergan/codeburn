@@ -256,9 +256,10 @@ switch:
   and their share, `N more`, and for the running week `All in Sessions ›`,
   which switches the list.
 - **Models**: as for a session.
-- `Ran out Tue 03:47` is a callout. A week cut short by a moved reset says so
-  and shows no full-week value; a week with no readings at its start says its
-  dates are inferred.
+- `Ran out Tue 03:47` is a callout. A week cut short by a moved reset or early
+  reset says so and still estimates its full-week value from the spend up to
+  its peak reading; a week with no readings at its start says its dates are
+  inferred.
 
 ### Trend › Hours
 
@@ -902,9 +903,13 @@ Spent in the menu bar equals `codeburn limits` on the Mac plus the VM's own
   minute.
 - **A moved weekly reset** ends the previous week at the new week's nominal
   start (its reset time minus seven days) when that falls after the old week's
-  last reading, and at the first new reading otherwise. A week cut short this
-  way shows no full-week value, since Anthropic changes limits when it moves
-  them.
+  last reading (or when only non-rising cached repeats appeared after it right
+  before a fresh near-empty reading), and at the first new reading otherwise.
+  Weeks ended early (`moved` or `early_reset`) still estimate their full-week
+  value by pairing the peak reading with the spend up to that reading (adjusting
+  for the starting baseline if a successor window's start was clipped to a
+  non-empty reading). `fullWeekAverage` averages listed past weeks on the
+  current plan.
 - **A percent drop of one point** within a week is treated as rounding; an
   early reset needs a drop of at least two points or a drop to zero.
 - **Week points per dollar**, the fallback estimate, divides a week's highest

@@ -209,4 +209,152 @@ describe('computeAntigravityLimits', () => {
     // not the previous week's ratio (~57.58 / $1015 = 0.057%/$, ~7.4%).
     expect(first.weekPct).toBeCloseTo(9.7, 0)
   })
+
+  it('estimates fullWeekUSD for previous weeks that ended on early resets and excludes old plans from fullWeekAverage', () => {
+    const multiResetReadings = [
+      // W1: Pro plan, ended early on upgrade to Ultra.
+      readingOf(line('2026-11-28T21:10:00Z', [
+        { id: 'gemini', week: [40, '2026-12-04T15:04:49Z'] },
+      ], 'Google AI Pro')),
+      // W2: Ultra, ended early after ~2.5 days, with a small tail call after the last reading.
+      readingOf(line('2026-11-28T21:40:00Z', [
+        { id: 'gemini', week: [0, '2026-12-05T21:32:55Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-11-30T23:30:00Z', [
+        { id: 'gemini', week: [28, '2026-12-05T21:32:55Z'] },
+      ], 'Google AI Ultra')),
+      // W3: Ultra, ended early after ~2.25 days.
+      readingOf(line('2026-12-01T11:20:00Z', [
+        { id: 'gemini', week: [0, '2026-12-08T11:15:32Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-02T23:30:00Z', [
+        { id: 'gemini', week: [40, '2026-12-08T11:15:34Z'] },
+      ], 'Google AI Ultra')),
+      // W4: Ultra, running now.
+      readingOf(line('2026-12-03T17:25:00Z', [
+        { id: 'gemini', week: [0, '2026-12-10T17:17:11Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-05T21:00:00Z', [
+        { id: 'gemini', week: [50, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+    ]
+    const multiResetCalls = [
+      // W1 Pro: $40 for 40% => $100 full week.
+      call('2026-11-28T20:00:00Z', 40),
+      // W2 Ultra: $560 by 23:30 (28% => $2,000), plus $100 unmeasured after the last reading.
+      call('2026-11-29T12:00:00Z', 560),
+      call('2026-12-01T00:30:00Z', 100),
+      // W3 Ultra: $760 for 40% => $1,900 full week.
+      call('2026-12-02T12:00:00Z', 760),
+      // W4 Ultra (running): $900 for 50% => $1,800 full week.
+      call('2026-12-04T12:00:00Z', 900),
+    ]
+    const report = computeAntigravityLimits({
+      now: t('2026-12-05T21:10:00Z'),
+      readings: multiResetReadings,
+      failures: [],
+      calls: multiResetCalls,
+    }).groups.find(g => g.id === 'gemini')!.report
+
+    expect(report.weeks).toHaveLength(4)
+    const [w4, w3, w2, w1] = report.weeks
+    expect(w4!.running).toBe(true)
+    expect(w4!.fullWeekUSD).toBeCloseTo(1800)
+
+    expect(w3!.endReason).toBe('moved')
+    expect(w3!.usedQuality).toBe('measured')
+    expect(w3!.fullWeekUSD).toBeCloseTo(1900)
+    expect(w3!.fullWeekQuality).toBe('estimated')
+
+    expect(w2!.endReason).toBe('moved')
+    expect(w2!.spentUSD).toBe(660)
+    expect(w2!.usedQuality).toBe('lowerBound')
+    // Must use the $560 measured up to the peak reading, not $660.
+    expect(w2!.fullWeekUSD).toBeCloseTo(2000)
+    expect(w2!.fullWeekQuality).toBe('estimated')
+
+    expect(w1!.endReason).toBe('moved')
+    expect(w1!.fullWeekUSD).toBeCloseTo(100)
+    expect(w1!.fullWeekQuality).toBe('estimated')
+
+    // Average over the current plan (Google AI Ultra: W2 $2,000 and W3 $1,900),
+    // excluding W1 from Google AI Pro ($100).
+    expect(report.fullWeekAverage).toEqual({ usd: 1950, basis: 2 })
+  })
+
+  it('cuts at nominal start when stale cached old-week readings follow an early reset', () => {
+    const staleBoundaryReadings = [
+      readingOf(line('2026-12-03T17:22:00Z', [
+        { id: 'gemini', week: [0, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-05T21:49:47Z', [
+        { id: 'gemini', week: [50, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+      // Cached stale repeats of the old window after the new cycle already began at 21:51:20Z.
+      readingOf(line('2026-12-05T21:51:46Z', [
+        { id: 'gemini', week: [50, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-05T21:53:46Z', [
+        { id: 'gemini', week: [50, '2026-12-10T17:17:14Z'] },
+      ], 'Google AI Ultra')),
+      // First reading of the fresh cycle (nominal start 21:50:00Z after 1-minute lead).
+      readingOf(line('2026-12-05T21:55:46Z', [
+        { id: 'gemini', week: [0.1, '2026-12-12T21:51:20Z'] },
+      ], 'Google AI Ultra')),
+      readingOf(line('2026-12-06T03:00:00Z', [
+        { id: 'gemini', week: [10, '2026-12-12T21:51:20Z'] },
+      ], 'Google AI Ultra')),
+    ]
+    const staleBoundaryCalls = [
+      call('2026-12-05T21:49:00Z', 900),
+      // Spend in the new cycle before the first new-cycle reading arrived.
+      call('2026-12-05T21:52:00Z', 3),
+      call('2026-12-06T02:00:00Z', 127),
+    ]
+    const report = computeAntigravityLimits({
+      now: t('2026-12-06T03:05:00Z'),
+      readings: staleBoundaryReadings,
+      failures: [],
+      calls: staleBoundaryCalls,
+    }).groups.find(g => g.id === 'gemini')!.report
+
+    const [current, previous] = report.weeks
+    expect(current!.start).toBe('2026-12-05T21:50:00.000Z')
+    expect(current!.spentUSD).toBe(130)
+    expect(current!.fullWeekUSD).toBeCloseTo(1300)
+
+    expect(previous!.end).toBe('2026-12-05T21:50:00.000Z')
+    expect(previous!.spentUSD).toBe(900)
+    expect(previous!.usedQuality).toBe('measured')
+    expect(previous!.fullWeekUSD).toBeCloseTo(1800)
+  })
+
+  it('does not split a window when Antigravity reset timestamps jitter across a :30 boundary', () => {
+    const jitterReadings = [
+      readingOf(line('2026-12-01T11:20:00Z', [
+        { id: 'gemini', five: [10, '2026-12-01T16:15:29Z'], week: [10, '2026-12-08T11:15:29Z'] },
+      ])),
+      readingOf(line('2026-12-01T13:00:00Z', [
+        { id: 'gemini', five: [40, '2026-12-01T16:15:32Z'], week: [25, '2026-12-08T11:15:32Z'] },
+      ])),
+    ]
+    const jitterCalls = [
+      call('2026-12-01T11:16:00Z', 100),
+      call('2026-12-01T12:30:00Z', 150),
+    ]
+    const report = computeAntigravityLimits({
+      now: t('2026-12-01T13:05:00Z'),
+      readings: jitterReadings,
+      failures: [],
+      calls: jitterCalls,
+    }).groups.find(g => g.id === 'gemini')!.report
+
+    expect(report.sessions).toHaveLength(1)
+    expect(report.sessions[0]!.spentUSD).toBe(250)
+    expect(report.sessions[0]!.fiveHourPct).toBe(40)
+    expect(report.weeks.filter(w => !w.startInferred)).toHaveLength(1)
+    expect(report.current.week!.spentUSD).toBe(250)
+    expect(report.current.week!.usedPct).toBe(25)
+    expect(report.current.week!.fullWeekUSD).toBeCloseTo(1000)
+  })
 })

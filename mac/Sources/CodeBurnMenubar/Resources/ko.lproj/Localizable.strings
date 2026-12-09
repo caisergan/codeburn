@@ -746,8 +746,9 @@
 "Claude session" = "Claude 세션";
 "Claude session: %@" = "Claude 세션: %@";
 "Current session (5h)" = "현재 세션(5시간)";
-"Cut short when Anthropic moved the weekly reset, so it has no full-week value" = "Anthropic이 주간 초기화 시점을 옮겨 짧아졌으므로 주간 전체 가치가 없습니다";
 "Days" = "일";
+"Ended early when the weekly limit reset" = "주간 한도가 일찍 초기화되어 조기 종료되었습니다";
+"Ended early when the weekly reset moved" = "주간 초기화 시점이 변경되어 조기 종료되었습니다";
 "Full week" = "주간 전체";
 "Hours" = "시간";
 "Keep Claude session numbers live while Claude is working" = "Claude가 작업하는 동안 세션 수치를 실시간으로 유지";

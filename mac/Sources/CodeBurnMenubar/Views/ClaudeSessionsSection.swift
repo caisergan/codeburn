@@ -2183,8 +2183,10 @@ private struct ClaudeWeekDetail: View {
         if week.running {
             out.append(L("This week · since %@", ClaudeSessionFormat.weekdayClock(week.start)))
         }
-        if week.endReason == .moved || week.endReason == .earlyReset {
-            out.append(L("Cut short when Anthropic moved the weekly reset, so it has no full-week value"))
+        if week.endReason == .moved {
+            out.append(L("Ended early when the weekly reset moved"))
+        } else if week.endReason == .earlyReset {
+            out.append(L("Ended early when the weekly limit reset"))
         }
         if week.startInferred {
             out.append(L("No readings at the start of this week; its dates are inferred"))

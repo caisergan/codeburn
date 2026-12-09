@@ -753,8 +753,9 @@
 "Claude session" = "Claude session";
 "Claude session: %@" = "Claude session: %@";
 "Current session (5h)" = "Current session (5h)";
-"Cut short when Anthropic moved the weekly reset, so it has no full-week value" = "Cut short when Anthropic moved the weekly reset, so it has no full-week value";
 "Days" = "Days";
+"Ended early when the weekly limit reset" = "Ended early when the weekly limit reset";
+"Ended early when the weekly reset moved" = "Ended early when the weekly reset moved";
 "Full week" = "Full week";
 "Hours" = "Hours";
 "Keep Claude session numbers live while Claude is working" = "Keep Claude session numbers live while Claude is working";

@@ -746,8 +746,9 @@
 "Claude session" = "Claudeセッション";
 "Claude session: %@" = "Claudeセッション: %@";
 "Current session (5h)" = "現在のセッション（5時間）";
-"Cut short when Anthropic moved the weekly reset, so it has no full-week value" = "Anthropicが週のリセットを移動したため短縮され、1週間分の値はありません";
 "Days" = "日";
+"Ended early when the weekly limit reset" = "週の上限が早期にリセットされたため終了しました";
+"Ended early when the weekly reset moved" = "週のリセット時期が変更されたため早期に終了しました";
 "Full week" = "1週間分";
 "Hours" = "時間";
 "Keep Claude session numbers live while Claude is working" = "Claudeの作業中はセッションの数値を最新に保つ";
