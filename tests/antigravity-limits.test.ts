@@ -1,12 +1,19 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  antigravityAccountId,
+  ANTIGRAVITY_LEGACY_ACCOUNT_ID,
+  type AntigravityAccountsFile,
+  type AntigravityTimelineEntry,
+} from '../src/antigravity-accounts.js'
+import {
   computeAntigravityLimits,
   groupForModel,
   parseAntigravityReadingLine,
+  type AntigravityFailedCheck,
   type AntigravityReading,
 } from '../src/antigravity-limits.js'
-import type { LimitCall } from '../src/claude-limits.js'
+import type { LimitCall, LimitPrompt } from '../src/claude-limits.js'
 
 const t = (s: string): number => Date.parse(s)
 
@@ -15,11 +22,17 @@ const GROUPS = [
   { id: '3p', name: 'Claude and GPT models', models: ['Claude Sonnet 4.6', 'GPT-OSS 120B (Medium)'] },
 ]
 
-function line(at: string, groups: Array<{ id: string; five?: [number, string | null]; week?: [number, string | null] }>, plan = 'Google AI Pro'): string {
+function line(
+  at: string,
+  groups: Array<{ id: string; five?: [number, string | null]; week?: [number, string | null] }>,
+  plan = 'Google AI Pro',
+  account?: string,
+): string {
   return JSON.stringify({
     at,
     ok: true,
     plan,
+    ...(account ? { account } : {}),
     groups: groups.map(g => ({
       id: g.id,
       name: GROUPS.find(x => x.id === g.id)?.name ?? g.id,
@@ -356,5 +369,355 @@ describe('computeAntigravityLimits', () => {
     expect(report.current.week!.spentUSD).toBe(250)
     expect(report.current.week!.usedPct).toBe(25)
     expect(report.current.week!.fullWeekUSD).toBeCloseTo(1000)
+  })
+
+  it('omits multi-account fields on untagged single-account logs (backwards compatibility)', () => {
+    expect(out.accountId).toBeUndefined()
+    expect(out.activeAccountId).toBeUndefined()
+    expect(out.accounts).toBeUndefined()
+  })
+})
+
+describe('multi-account Antigravity limits', () => {
+  const PRO_ID = antigravityAccountId('pro@example.com')
+  const ULTRA_ID = antigravityAccountId('ultra@example.com')
+  const IDLE_ID = antigravityAccountId('idle@example.com')
+
+  it('parses optional account on both ok:true and ok:false reading lines', () => {
+    const okTagged = parseAntigravityReadingLine(line(
+      '2026-12-05T10:00:00Z',
+      [{ id: 'gemini', five: [10, '2026-12-05T15:00:00Z'] }],
+      'Google AI Pro',
+      PRO_ID,
+    ))
+    expect(okTagged?.reading?.account).toBe(PRO_ID)
+
+    const failTagged = parseAntigravityReadingLine(JSON.stringify({
+      at: '2026-12-05T10:05:00Z',
+      ok: false,
+      reason: 'auth',
+      account: PRO_ID,
+    }))
+    expect(failTagged?.failure).toEqual({
+      at: t('2026-12-05T10:05:00Z'),
+      reason: 'auth',
+      account: PRO_ID,
+    })
+
+    // Untagged lines remain free of an account property.
+    const okUntagged = parseAntigravityReadingLine(line(
+      '2026-12-05T10:00:00Z',
+      [{ id: 'gemini', five: [10, '2026-12-05T15:00:00Z'] }],
+    ))
+    expect(okUntagged?.reading).not.toHaveProperty('account')
+  })
+
+  it('strictly isolates interleaved Pro and Ultra accounts with overlapping 5h windows, distinct weekly schedules, failures, prompts, and legacy data', () => {
+    const accountsFile: AntigravityAccountsFile = {
+      version: 1,
+      activeAccountId: ULTRA_ID,
+      accounts: {
+        [PRO_ID]: {
+          id: PRO_ID,
+          email: 'pro@example.com',
+          label: 'Personal Pro',
+          plan: 'Google AI Pro',
+          firstSeenAt: '2026-12-01T00:00:00Z',
+          lastSeenAt: '2026-12-05T13:30:00Z',
+        },
+        [ULTRA_ID]: {
+          id: ULTRA_ID,
+          email: 'ultra@example.com',
+          label: 'Work Ultra',
+          plan: 'Google AI Ultra',
+          firstSeenAt: '2026-12-01T00:00:00Z',
+          lastSeenAt: '2026-12-05T14:00:00Z',
+        },
+        [IDLE_ID]: {
+          id: IDLE_ID,
+          email: 'idle@example.com',
+          label: 'Unused Account',
+          plan: 'Google AI Free',
+          firstSeenAt: '2026-12-01T00:00:00Z',
+          lastSeenAt: '2026-12-02T00:00:00Z',
+        },
+      },
+    }
+
+    // Legacy reading + call occurred on Dec 4 before tracking started on Dec 5 10:00.
+    // On Dec 5, Pro (5h 10:00..15:00, week resets Dec 12 10:00) and Ultra
+    // (5h 11:00..16:00, week resets Dec 11 18:00) interleave multiple times!
+    const timeline: AntigravityTimelineEntry[] = [
+      { at: '2026-12-05T10:00:00Z', account: PRO_ID, source: 'local', cascadeId: 'chat-pro' },
+      { at: '2026-12-05T11:00:00Z', account: ULTRA_ID, source: 'local', cascadeId: 'chat-shared' },
+      { at: '2026-12-05T12:00:00Z', account: PRO_ID, source: 'local', cascadeId: 'chat-shared' },
+      { at: '2026-12-05T13:00:00Z', account: ULTRA_ID, source: 'local', cascadeId: 'chat-ultra' },
+    ]
+
+    const readings: AntigravityReading[] = [
+      // Legacy untagged reading on Dec 4.
+      readingOf(line('2026-12-04T12:00:00Z', [
+        { id: 'gemini', five: [25, '2026-12-04T15:00:00Z'], week: [20, '2026-12-11T10:00:00Z'] },
+      ], 'Google AI Pro')),
+      // Pro reading #1 (10:15): 20% 5h, 10% week.
+      readingOf(line('2026-12-05T10:15:00Z', [
+        { id: 'gemini', five: [20, '2026-12-05T15:01:00Z'], week: [10, '2026-12-12T10:01:00Z'] },
+      ], 'Google AI Pro', PRO_ID)),
+      // Ultra reading #1 (11:15): 10% 5h, 5% week (completely different 5h & 7d resets!).
+      readingOf(line('2026-12-05T11:15:00Z', [
+        { id: 'gemini', five: [10, '2026-12-05T16:01:00Z'], week: [5, '2026-12-11T18:01:00Z'] },
+      ], 'Google AI Ultra', ULTRA_ID)),
+      // Pro reading #2 (12:30): 40% 5h, 20% week (same Pro window, never split!).
+      readingOf(line('2026-12-05T12:30:00Z', [
+        { id: 'gemini', five: [40, '2026-12-05T15:01:00Z'], week: [20, '2026-12-12T10:01:00Z'] },
+      ], 'Google AI Pro', PRO_ID)),
+      // Ultra reading #2 (13:30): 25% 5h, 10% week (same Ultra window, never split!).
+      readingOf(line('2026-12-05T13:30:00Z', [
+        { id: 'gemini', five: [25, '2026-12-05T16:01:00Z'], week: [10, '2026-12-11T18:01:00Z'] },
+      ], 'Google AI Ultra', ULTRA_ID)),
+    ]
+
+    const failures: AntigravityFailedCheck[] = [
+      // Pre-tracking untagged failure -> legacy only.
+      { at: t('2026-12-04T11:00:00Z'), reason: 'network' },
+      // Tagged failure on Pro -> Pro only.
+      { at: t('2026-12-05T10:30:00Z'), reason: 'auth', account: PRO_ID },
+      // Untagged failure while Pro is active at 12:15 -> Pro only (NOT Ultra!).
+      { at: t('2026-12-05T12:15:00Z'), reason: 'network' },
+    ]
+
+    const calls: LimitCall[] = [
+      // Legacy spend: $15 -> 25% of $60 session / 20% of $75 week.
+      call('2026-12-04T10:30:00Z', 15, 'gemini-4-neon', 'chat-legacy'),
+      // Pro spend: $20 at 10:05 + $20 at 12:10 = $40 -> 40% 5h ($100 fullSession), 20% week ($200 fullWeek).
+      call('2026-12-05T10:05:00Z', 20, 'gemini-4-neon', 'chat-pro'),
+      call('2026-12-05T12:10:00Z', 20, 'gemini-4-neon', 'chat-shared'),
+      // Ultra spend: $80 at 11:05 + $120 at 13:10 = $200 -> 25% 5h ($800 fullSession), 10% week ($2000 fullWeek).
+      call('2026-12-05T11:05:00Z', 80, 'gemini-4-neon', 'chat-shared'),
+      call('2026-12-05T13:10:00Z', 120, 'gemini-4-neon', 'chat-ultra'),
+    ]
+
+    const prompts: LimitPrompt[] = [
+      { at: t('2026-12-05T10:04:00Z'), chatId: 'chat-pro', text: 'pro prompt' },
+      { at: t('2026-12-05T11:04:00Z'), chatId: 'chat-shared', text: 'shared on ultra' },
+      { at: t('2026-12-05T12:09:00Z'), chatId: 'chat-shared', text: 'shared on pro' },
+      { at: t('2026-12-05T13:09:00Z'), chatId: 'chat-ultra', text: 'ultra prompt' },
+    ]
+
+    const now = t('2026-12-05T13:45:00Z')
+
+    // Default selection -> active account (Ultra).
+    const ultraOut = computeAntigravityLimits({ now, readings, failures, calls, prompts, accountsFile, timeline })
+    expect(ultraOut.accountId).toBe(ULTRA_ID)
+    expect(ultraOut.activeAccountId).toBe(ULTRA_ID)
+    expect(ultraOut.plan).toBe('Google AI Ultra')
+    expect(ultraOut.readingsThrough).toBe('2026-12-05T13:30:00.000Z')
+
+    // Accounts ordering: active (Ultra) first, then Pro (newer lastSeenAt), Idle, then legacy LAST.
+    expect(ultraOut.accounts?.map(a => a.id)).toEqual([ULTRA_ID, PRO_ID, IDLE_ID, ANTIGRAVITY_LEGACY_ACCOUNT_ID])
+    expect(ultraOut.accounts?.[0]).toMatchObject({ id: ULTRA_ID, active: true, hasReadings: true, hasCalls: true })
+    expect(ultraOut.accounts?.[2]).toMatchObject({ id: IDLE_ID, active: false, hasReadings: false, hasCalls: false })
+    expect(ultraOut.accounts?.[3]).toMatchObject({ id: ANTIGRAVITY_LEGACY_ACCOUNT_ID, isLegacy: true, active: false, hasReadings: true, hasCalls: true })
+
+    const ultraGemini = ultraOut.groups.find(g => g.id === 'gemini')!.report
+    expect(ultraGemini.sessions).toHaveLength(1)
+    expect(ultraGemini.sessions[0]!.start).toBe('2026-12-05T11:00:00.000Z')
+    expect(ultraGemini.sessions[0]!.end).toBe('2026-12-05T16:00:00.000Z')
+    expect(ultraGemini.sessions[0]!.spentUSD).toBe(200)
+    expect(ultraGemini.sessions[0]!.fiveHourPct).toBe(25)
+    expect(ultraGemini.sessions[0]!.fullSessionUSD).toBeCloseTo(800)
+    expect(ultraGemini.weeks.filter(w => !w.startInferred)).toHaveLength(1)
+    expect(ultraGemini.weeks.filter(w => w.endReason === 'moved' || w.endReason === 'early_reset')).toHaveLength(0)
+    expect(ultraGemini.current.week!.endReason).toBe('running')
+    expect(ultraGemini.current.week!.spentUSD).toBe(200)
+    expect(ultraGemini.current.week!.usedPct).toBe(10)
+    expect(ultraGemini.current.week!.fullWeekUSD).toBeCloseTo(2000)
+    // Interleaved Pro readings must NOT trigger a false planRestart or gaps on Ultra.
+    expect(ultraGemini.rate.restartedAt).toBeNull()
+    expect(ultraGemini.gaps).toHaveLength(0)
+    // Shared chat prompts must keep ONLY Ultra's prompt on Ultra!
+    const ultraSharedChat = ultraGemini.sessions[0]!.chats.find(c => c.sessionId === 'chat-shared')!
+    expect(ultraSharedChat.prompts.map(p => p.text)).toEqual(['shared on ultra'])
+
+    // Explicit selection -> Pro account.
+    const proOut = computeAntigravityLimits({ now, readings, failures, calls, prompts, accountsFile, timeline, accountId: PRO_ID })
+    expect(proOut.accountId).toBe(PRO_ID)
+    expect(proOut.plan).toBe('Google AI Pro')
+    expect(proOut.readingsThrough).toBe('2026-12-05T12:30:00.000Z')
+    const proGemini = proOut.groups.find(g => g.id === 'gemini')!.report
+    expect(proGemini.sessions).toHaveLength(1)
+    expect(proGemini.sessions[0]!.start).toBe('2026-12-05T10:00:00.000Z')
+    expect(proGemini.sessions[0]!.end).toBe('2026-12-05T15:00:00.000Z')
+    expect(proGemini.sessions[0]!.spentUSD).toBe(40)
+    expect(proGemini.sessions[0]!.fiveHourPct).toBe(40)
+    expect(proGemini.sessions[0]!.fullSessionUSD).toBeCloseTo(100)
+    expect(proGemini.weeks.filter(w => !w.startInferred)).toHaveLength(1)
+    expect(proGemini.weeks.filter(w => w.endReason === 'moved' || w.endReason === 'early_reset')).toHaveLength(0)
+    expect(proGemini.current.week!.spentUSD).toBe(40)
+    expect(proGemini.current.week!.usedPct).toBe(20)
+    expect(proGemini.current.week!.fullWeekUSD).toBeCloseTo(200)
+    expect(proGemini.rate.restartedAt).toBeNull()
+    // Pro gets its tagged failure and untagged-during-Pro failure (2 gaps separated by 10:15 success? Wait: 10:30 and 12:15 are consecutive failures with no Pro success between them -> 1 gap from 10:30 to 12:15!).
+    expect(proGemini.gaps).toHaveLength(1)
+    const proSharedChat = proGemini.sessions[0]!.chats.find(c => c.sessionId === 'chat-shared')!
+    expect(proSharedChat.prompts.map(p => p.text)).toEqual(['shared on pro'])
+
+    // Explicit selection -> legacy bucket.
+    const legacyOut = computeAntigravityLimits({ now, readings, failures, calls, prompts, accountsFile, timeline, accountId: ANTIGRAVITY_LEGACY_ACCOUNT_ID })
+    expect(legacyOut.accountId).toBe(ANTIGRAVITY_LEGACY_ACCOUNT_ID)
+    expect(legacyOut.plan).toBe('Google AI Pro')
+    const legacyGemini = legacyOut.groups.find(g => g.id === 'gemini')!.report
+    expect(legacyGemini.sessions).toHaveLength(1)
+    expect(legacyGemini.sessions[0]!.spentUSD).toBe(15)
+    expect(legacyGemini.gaps).toHaveLength(1)
+    expect(legacyGemini.gaps[0]!.from).toBe('2026-12-04T11:00:00.000Z')
+
+    // Idle account with 0 readings falls back to registry plan without leaking other accounts.
+    const idleOut = computeAntigravityLimits({ now, readings, failures, calls, prompts, accountsFile, timeline, accountId: IDLE_ID })
+    expect(idleOut.accountId).toBe(IDLE_ID)
+    expect(idleOut.plan).toBe('Google AI Free')
+    expect(idleOut.readingsThrough).toBeNull()
+    expect(idleOut.groups.find(g => g.id === 'gemini')!.report.sessions).toHaveLength(0)
+
+    // Unknown account ID returns empty report with the real accounts list (no crash, no mixing).
+    const unknownOut = computeAntigravityLimits({ now, readings, failures, calls, prompts, accountsFile, timeline, accountId: 'acc_0000000000000000' })
+    expect(unknownOut.accountId).toBe('acc_0000000000000000')
+    expect(unknownOut.plan).toBeNull()
+    expect(unknownOut.readingsThrough).toBeNull()
+    expect(unknownOut.accounts?.map(a => a.id)).toEqual([ULTRA_ID, PRO_ID, IDLE_ID, ANTIGRAVITY_LEGACY_ACCOUNT_ID])
+    expect(unknownOut.groups.find(g => g.id === 'gemini')!.report.sessions).toHaveLength(0)
+  })
+
+  it('omits legacy from accounts list when legacy has neither readings nor calls', () => {
+    const accountsFile: AntigravityAccountsFile = {
+      version: 1,
+      activeAccountId: PRO_ID,
+      accounts: {
+        [PRO_ID]: {
+          id: PRO_ID,
+          email: 'pro@example.com',
+          plan: 'Google AI Pro',
+          firstSeenAt: '2026-12-05T10:00:00Z',
+          lastSeenAt: '2026-12-05T11:00:00Z',
+        },
+      },
+    }
+    const readings = [
+      readingOf(line('2026-12-05T10:30:00Z', [
+        { id: 'gemini', five: [10, '2026-12-05T15:00:00Z'] },
+      ], 'Google AI Pro', PRO_ID)),
+    ]
+    const calls = [call('2026-12-05T10:10:00Z', 10)]
+    const out = computeAntigravityLimits({
+      now: t('2026-12-05T11:00:00Z'),
+      readings,
+      failures: [],
+      calls,
+      accountsFile,
+      timeline: [{ at: '2026-12-05T10:00:00Z', account: PRO_ID }],
+    })
+    expect(out.accounts?.map(a => a.id)).toEqual([PRO_ID])
+    expect(out.accounts?.some(a => a.isLegacy)).toBe(false)
+  })
+
+  it('handles 150,000 legacy calls without throwing a Math.max spread stack overflow', () => {
+    const accountsFile: AntigravityAccountsFile = {
+      version: 1,
+      activeAccountId: PRO_ID,
+      accounts: {
+        [PRO_ID]: {
+          id: PRO_ID,
+          email: 'pro@example.com',
+          plan: 'Google AI Pro',
+          firstSeenAt: '2026-12-05T10:00:00Z',
+          lastSeenAt: '2026-12-05T11:00:00Z',
+        },
+      },
+    }
+    const baseMs = t('2026-12-01T00:00:00Z')
+    const count = 150_000
+    const calls: LimitCall[] = new Array(count)
+    for (let i = 0; i < count; i++) {
+      calls[i] = {
+        at: baseMs + i * 1000,
+        costUSD: 0.01,
+        tokens: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0 },
+        model: 'gemini-4-neon',
+        unpriced: false,
+        chatId: 'chat-legacy',
+        chatTitle: 'title chat-legacy',
+      }
+    }
+    const out = computeAntigravityLimits({
+      now: t('2026-12-05T11:00:00Z'),
+      readings: [
+        readingOf(line('2026-12-05T10:05:00Z', [
+          { id: 'gemini', five: [10, '2026-12-05T15:00:00Z'] },
+        ], 'Google AI Pro', PRO_ID)),
+      ],
+      failures: [],
+      calls,
+      accountsFile,
+      timeline: [{ at: '2026-12-05T10:00:00Z', account: PRO_ID }],
+    })
+    const legacyAcc = out.accounts?.find(a => a.id === ANTIGRAVITY_LEGACY_ACCOUNT_ID)
+    expect(legacyAcc).toBeDefined()
+    expect(legacyAcc?.lastSeenAt).toBe(new Date(baseMs + (count - 1) * 1000).toISOString())
+  })
+
+  it('hides removedAccountIds from accounts list while still allowing explicit --account selection', () => {
+    const accountsFile: AntigravityAccountsFile = {
+      version: 1,
+      activeAccountId: ULTRA_ID,
+      accounts: {
+        [ULTRA_ID]: {
+          id: ULTRA_ID,
+          email: 'ultra@example.com',
+          plan: 'Google AI Ultra',
+          firstSeenAt: '2026-12-05T11:00:00Z',
+          lastSeenAt: '2026-12-05T11:30:00Z',
+        },
+      },
+      removedAccountIds: [PRO_ID],
+    }
+    const readings = [
+      readingOf(line('2026-12-05T10:15:00Z', [
+        { id: 'gemini', five: [20, '2026-12-05T15:01:00Z'] },
+      ], 'Google AI Pro', PRO_ID)),
+      readingOf(line('2026-12-05T11:15:00Z', [
+        { id: 'gemini', five: [10, '2026-12-05T16:01:00Z'] },
+      ], 'Google AI Ultra', ULTRA_ID)),
+    ]
+    const timeline: AntigravityTimelineEntry[] = [
+      { at: '2026-12-05T10:00:00Z', account: PRO_ID },
+      { at: '2026-12-05T11:00:00Z', account: ULTRA_ID },
+    ]
+    const calls = [
+      call('2026-12-05T10:05:00Z', 20),
+      call('2026-12-05T11:05:00Z', 80),
+    ]
+    const ultraOut = computeAntigravityLimits({
+      now: t('2026-12-05T11:30:00Z'),
+      readings,
+      failures: [],
+      calls,
+      accountsFile,
+      timeline,
+    })
+    expect(ultraOut.accounts?.map(a => a.id)).toEqual([ULTRA_ID])
+    expect(ultraOut.groups.find(g => g.id === 'gemini')!.report.sessions[0]!.spentUSD).toBe(80)
+
+    const explicitRemoved = computeAntigravityLimits({
+      now: t('2026-12-05T11:30:00Z'),
+      readings,
+      failures: [],
+      calls,
+      accountsFile,
+      timeline,
+      accountId: PRO_ID,
+    })
+    expect(explicitRemoved.accountId).toBe(PRO_ID)
+    expect(explicitRemoved.accounts?.map(a => a.id)).toEqual([ULTRA_ID])
+    expect(explicitRemoved.groups.find(g => g.id === 'gemini')!.report.sessions[0]!.spentUSD).toBe(20)
   })
 })

@@ -24,15 +24,22 @@ final class ClaudeActivityMonitor: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _lastWriteAt: Date?
+    private var _lastWrittenPath: String?
+    private var _onFileWrite: (@Sendable (_ path: String, _ at: Date) -> Void)?
     private var stream: FSEventStreamRef?
     private var watchedPaths: [String] = []
     private let queue: DispatchQueue
     /// The file names that count as a write.
     let suffixes: [String]
 
-    init(label: String = "org.agentseal.codeburn.claude-activity", suffixes: [String] = [".jsonl"]) {
+    init(
+        label: String = "org.agentseal.codeburn.claude-activity",
+        suffixes: [String] = [".jsonl"],
+        onFileWrite: (@Sendable (_ path: String, _ at: Date) -> Void)? = nil
+    ) {
         self.queue = DispatchQueue(label: label, qos: .utility)
         self.suffixes = suffixes
+        self._onFileWrite = onFileWrite
     }
 
     var lastWriteAt: Date? {
@@ -41,11 +48,41 @@ final class ClaudeActivityMonitor: @unchecked Sendable {
         return _lastWriteAt
     }
 
-    /// Test seam and FSEvents callback target.
-    func noteWrite(at date: Date = Date()) {
+    var lastWrittenPath: String? {
         lock.lock()
-        if _lastWriteAt.map({ date > $0 }) ?? true { _lastWriteAt = date }
+        defer { lock.unlock() }
+        return _lastWrittenPath
+    }
+
+    /// Optional lightweight callback fired off-lock whenever a watched file with
+    /// a matching suffix is created or modified.
+    var onFileWrite: (@Sendable (_ path: String, _ at: Date) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onFileWrite
+        }
+        set {
+            lock.lock()
+            _onFileWrite = newValue
+            lock.unlock()
+        }
+    }
+
+    /// Test seam and FSEvents callback target.
+    func noteWrite(at date: Date = Date(), path: String? = nil) {
+        lock.lock()
+        if _lastWriteAt.map({ date > $0 }) ?? true {
+            _lastWriteAt = date
+            if let path { _lastWrittenPath = path }
+        } else if let path, _lastWrittenPath == nil {
+            _lastWrittenPath = path
+        }
+        let callback = _onFileWrite
         lock.unlock()
+        if let path, let callback {
+            callback(path, date)
+        }
     }
 
     /// The directory V1 follows: the default account's transcripts. Readings
@@ -86,14 +123,17 @@ final class ClaudeActivityMonitor: @unchecked Sendable {
             guard let info else { return }
             let monitor = Unmanaged<ClaudeActivityMonitor>.fromOpaque(info).takeUnretainedValue()
             let names = Unmanaged<CFArray>.fromOpaque(paths).takeUnretainedValue() as? [String] ?? []
+            var seen = Set<String>()
+            let now = Date()
             for index in 0..<count {
                 let flag = Int(flags[index])
                 let isFile = flag & kFSEventStreamEventFlagItemIsFile != 0
                 let written = flag & (kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemCreated) != 0
                 let name = index < names.count ? names[index] : ""
-                if isFile, written, monitor.suffixes.contains(where: { name.hasSuffix($0) }) {
-                    monitor.noteWrite()
-                    return
+                if isFile, written, !name.isEmpty,
+                   monitor.suffixes.contains(where: { name.hasSuffix($0) }),
+                   seen.insert(name).inserted {
+                    monitor.noteWrite(at: now, path: name)
                 }
             }
         }

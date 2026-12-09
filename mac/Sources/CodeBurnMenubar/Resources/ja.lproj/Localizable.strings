@@ -866,6 +866,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "%@ でウォームを送信しました。新しいウィンドウはまだ表示されていません。";
 "A 5-hour window is already running, so nothing was sent" = "5時間ウィンドウがすでに進行中のため、何も送信していません";
 "The weekly limit is used up, so nothing was sent" = "週間上限に達しているため、何も送信していません";
+"The signed-in Antigravity account changed, so nothing was sent" = "サインイン中の Antigravity アカウントが変わったため、何も送信していません";
 "Couldn't read Claude usage on %@, so nothing was sent" = "%@ で Claude の使用量を読み取れなかったため、何も送信していません";
 "Claude Code isn't installed there" = "そこには Claude Code がインストールされていません";
 "Claude Code didn't answer" = "Claude Code が応答しませんでした";
@@ -985,3 +986,35 @@
 "Session numbers" = "セッションの数値";
 "Keep Antigravity session numbers live while Antigravity is working" = "Antigravityの作業中はセッションの数値を最新に保つ";
 "Checks your Antigravity quota every 2 minutes while the app, agy or the IDE is working and for 10 minutes after. Nothing runs while idle." = "アプリ、agy、IDEの作業中とその後10分間、2分ごとにAntigravityのクォータを確認します。待機中は何も実行しません。";
+
+/* Antigravity multi-account */
+"Account" = "アカウント";
+"Accounts" = "アカウント";
+"Accounts (view only)" = "アカウント（閲覧のみ）";
+"Active" = "使用中";
+"Alias (optional)" = "別名（任意）";
+"All accounts" = "すべて";
+"Antigravity account" = "Antigravity アカウント";
+"Archive" = "アーカイブ";
+"Archived" = "アーカイブ";
+"Cached" = "キャッシュ";
+"CodeBurn tracks observed Antigravity accounts locally so you can inspect past sessions and cached quota after switching sign-ins. Removing an account only clears CodeBurn's local cache; Antigravity is untouched." = "CodeBurn は検出した Antigravity アカウントをローカルに記録し、サインインを切り替えた後も過去のセッションやキャッシュ済みクォータを確認できるようにします。アカウントを削除しても CodeBurn のローカルキャッシュのみが消去され、Antigravity には影響しません。";
+"Earlier" = "以前";
+"Earlier (before tracking)" = "以前（追跡前）";
+"Last seen %@" = "最終確認 %@";
+"Loading sessions…" = "セッションを読み込み中…";
+"No Antigravity accounts observed yet. Sign in to Antigravity and CodeBurn will record each account automatically." = "まだ Antigravity アカウントが検出されていません。Antigravity にサインインすると、CodeBurn が各アカウントを自動的に記録します。";
+"No quota snapshot cached for this account yet." = "このアカウントのクォータスナップショットはまだキャッシュされていません。";
+"Past" = "過去";
+"Quota bars aren't available for logs recorded before account tracking." = "アカウント追跡開始前のログにはクォータバーは表示されません。";
+"Remove cached account?" = "キャッシュ済みアカウントを削除しますか？";
+"Rename" = "名前を変更";
+"Save" = "保存";
+"Signed in" = "サインイン中";
+"Signed out of Antigravity" = "Antigravity からサインアウト中";
+"This only removes %@ from CodeBurn's local cache. Your Antigravity sign-in and conversations are untouched." = "CodeBurn のローカルキャッシュから %@ のみを削除します。Antigravity のサインインや会話には影響しません。";
+"Viewing cached account" = "キャッシュ済みアカウントを表示中";
+"Viewing cached account · Active: %@" = "キャッシュ済みアカウントを表示中 · 使用中: %@";
+"Viewing cached account — sign in to this account to warm" = "キャッシュ済みアカウントを表示中 — ウォームするにはこのアカウントにサインインしてください";
+"Viewing pre-tracking logs" = "追跡前のログを表示中";
+"Viewing pre-tracking logs · Active: %@" = "追跡前のログを表示中 · 使用中: %@";

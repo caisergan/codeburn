@@ -866,6 +866,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "Préchauffage envoyé sur %@. La nouvelle fenêtre n’apparaît pas encore.";
 "A 5-hour window is already running, so nothing was sent" = "Une fenêtre de 5 heures est déjà en cours, rien n’a été envoyé";
 "The weekly limit is used up, so nothing was sent" = "La limite hebdomadaire est atteinte, rien n’a été envoyé";
+"The signed-in Antigravity account changed, so nothing was sent" = "Le compte Antigravity connecté a changé, rien n’a été envoyé";
 "Couldn't read Claude usage on %@, so nothing was sent" = "Impossible de lire l’utilisation de Claude sur %@, rien n’a été envoyé";
 "Claude Code isn't installed there" = "Claude Code n’y est pas installé";
 "Claude Code didn't answer" = "Claude Code n’a pas répondu";
@@ -985,3 +986,35 @@
 "Session numbers" = "Chiffres de session";
 "Keep Antigravity session numbers live while Antigravity is working" = "Garder les chiffres de session Antigravity à jour pendant qu'Antigravity travaille";
 "Checks your Antigravity quota every 2 minutes while the app, agy or the IDE is working and for 10 minutes after. Nothing runs while idle." = "Vérifie votre quota Antigravity toutes les 2 minutes pendant que l'app, agy ou l'IDE travaille et 10 minutes après. Rien ne tourne au repos.";
+
+/* Antigravity multi-account */
+"Account" = "Compte";
+"Accounts" = "Comptes";
+"Accounts (view only)" = "Comptes (lecture seule)";
+"Active" = "Actif";
+"Alias (optional)" = "Alias (facultatif)";
+"All accounts" = "Tous les comptes";
+"Antigravity account" = "Compte Antigravity";
+"Archive" = "Archive";
+"Archived" = "Archivé";
+"Cached" = "En cache";
+"CodeBurn tracks observed Antigravity accounts locally so you can inspect past sessions and cached quota after switching sign-ins. Removing an account only clears CodeBurn's local cache; Antigravity is untouched." = "CodeBurn enregistre localement les comptes Antigravity observés afin que vous puissiez consulter les sessions passées et les quotas en cache après un changement de compte. Supprimer un compte efface uniquement le cache local de CodeBurn ; Antigravity reste intact.";
+"Earlier" = "Avant";
+"Earlier (before tracking)" = "Avant le suivi";
+"Last seen %@" = "Vu %@";
+"Loading sessions…" = "Chargement des sessions…";
+"No Antigravity accounts observed yet. Sign in to Antigravity and CodeBurn will record each account automatically." = "Aucun compte Antigravity observé pour le moment. Connectez-vous à Antigravity et CodeBurn enregistrera automatiquement chaque compte.";
+"No quota snapshot cached for this account yet." = "Aucun instantané de quota en cache pour ce compte.";
+"Past" = "Passé";
+"Quota bars aren't available for logs recorded before account tracking." = "Les barres de quota ne sont pas disponibles pour les journaux antérieurs au suivi de compte.";
+"Remove cached account?" = "Supprimer le compte en cache ?";
+"Rename" = "Renommer";
+"Save" = "Enregistrer";
+"Signed in" = "Connecté";
+"Signed out of Antigravity" = "Déconnecté d'Antigravity";
+"This only removes %@ from CodeBurn's local cache. Your Antigravity sign-in and conversations are untouched." = "Cela supprime uniquement %@ du cache local de CodeBurn. Votre connexion et vos conversations Antigravity restent intactes.";
+"Viewing cached account" = "Compte en cache";
+"Viewing cached account · Active: %@" = "Compte en cache · Actif : %@";
+"Viewing cached account — sign in to this account to warm" = "Compte en cache — connectez-vous à ce compte pour préchauffer";
+"Viewing pre-tracking logs" = "Journaux avant suivi";
+"Viewing pre-tracking logs · Active: %@" = "Journaux avant suivi · Actif : %@";

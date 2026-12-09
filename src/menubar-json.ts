@@ -148,6 +148,8 @@ import type { LiveSessionsBlock } from './live-sessions.js'
 import type { CursorSyncStatus } from './cursor-sync.js'
 import { buildTelemetrySnapshot, type TelemetrySnapshot, type TelemetrySnapshotInput } from './telemetry-snapshot.js'
 import type { SessionCountBasis } from './session-count-label.js'
+import type { AntigravityAccountSelector, AntigravityAccountSelectorOption } from './types.js'
+export type { AntigravityAccountSelector, AntigravityAccountSelectorOption }
 
 const TOP_ACTIVITIES_LIMIT = 20
 const TOP_FINDINGS_LIMIT = 10
@@ -544,6 +546,7 @@ export type MenubarPayload = {
   /// combined usage. Remote entries contain aggregate, sanitized payloads.
   combinedDevices?: CombinedDevicePayload[]
   claudeConfigs?: ClaudeConfigSelector
+  antigravityAccounts?: AntigravityAccountSelector
   /// Anonymised, fully bucketed daily aggregate for consent-gated product
   /// telemetry: the `usage_snapshot` event that the desktop app and the Windows
   /// tray both send verbatim, so the two surfaces cannot drift apart. Opaque to
@@ -819,6 +822,7 @@ export function buildMenubarPayload(
   granularHistory?: GranularHistory,
   stale?: boolean,
   hydration?: HydrationState,
+  antigravityAccounts?: AntigravityAccountSelector,
 ): MenubarPayload {
   const payload: MenubarPayload = {
     generated: new Date().toISOString(),
@@ -873,6 +877,9 @@ export function buildMenubarPayload(
   payload.telemetrySnapshot = buildTelemetrySnapshot(payload, breakdowns?.telemetry)
   if (claudeConfigs && claudeConfigs.options.length > 1) {
     payload.claudeConfigs = claudeConfigs
+  }
+  if (antigravityAccounts && antigravityAccounts.options.length > 0) {
+    payload.antigravityAccounts = antigravityAccounts
   }
   if (stale) {
     payload.stale = true

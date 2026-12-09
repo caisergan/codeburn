@@ -5786,6 +5786,49 @@ export function filterProjectsByCall(projects: ProjectSummary[], keep: (call: Pa
   return filtered.sort((a, b) => b.totalCostUSD - a.totalCostUSD)
 }
 
+/// Keep only Antigravity calls attributed to `accountId` (or `"legacy"`),
+/// passing each session's `cascadeId` (`session.sessionId`) into `attributeCall`
+/// and rebuilding every nested total from the surviving calls.
+export function filterProjectsByAntigravityAccount(
+  projects: ProjectSummary[],
+  attributeCall: (call: { at: number; cascadeId?: string }) => string,
+  accountId: string,
+): ProjectSummary[] {
+  const filtered: ProjectSummary[] = []
+  for (const project of projects) {
+    const sessions: SessionSummary[] = []
+    const anchors: SessionSummary[] = [...(project.subagentAnchors ?? [])]
+    const survivingIdentities = new Set<string>()
+    for (const session of project.sessions) {
+      const cascadeId = session.parentSessionId ?? session.sessionId
+      const keep = (call: ParsedApiCall): boolean => {
+        if (call.provider !== 'antigravity') return false
+        const at = Date.parse(call.timestamp)
+        if (!Number.isFinite(at)) return false
+        return attributeCall({ at, cascadeId }) === accountId
+      }
+      const turns = session.turns.flatMap(turn => {
+        const sliced = classifiedTurnSlicedToCalls(turn, keep)
+        return sliced ? [sliced] : []
+      })
+      if (turns.length === 0) {
+        if (isSpawnParent(session)) anchors.push(session)
+        continue
+      }
+      const rebuilt = buildSessionSummary(session.sessionId, session.project, turns, session.mcpInventory, session.source)
+      carryLinkageFields(rebuilt, session)
+      if (session.prRefsAtRangeStart?.length) rebuilt.prRefsAtRangeStart = session.prRefsAtRangeStart
+      survivingIdentities.add(sessionIdentity(session))
+      sessions.push(rebuilt)
+    }
+
+    const dedupedAnchors = dedupeAnchors(anchors, survivingIdentities)
+    if (sessions.length === 0 && dedupedAnchors.length === 0) continue
+    filtered.push(summarizeProject(project.project, project.projectPath, sessions, dedupedAnchors))
+  }
+  return filtered.sort((a, b) => b.totalCostUSD - a.totalCostUSD)
+}
+
 const CLAUDE_LEDGER_MATCH_WINDOW_MS = 30 * 1000
 
 function claudeLedgerModelIdentity(model: string): { base: string; route?: string } {

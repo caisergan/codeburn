@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CoreServices
 import SwiftUI
 import AppKit
 import Observation
@@ -12,6 +13,350 @@ private let refreshLoopWatchdogSeconds: TimeInterval = 90
 private let statusPayloadRefreshWatchdogSeconds: TimeInterval = 60
 private let refreshRateLimitSeconds: TimeInterval = 5
 private let interactiveQuotaRefreshFloorSeconds: TimeInterval = 30
+private let antigravityAccountCheckIntervalSeconds: TimeInterval = 60
+
+/// Lightweight FSEvents watcher on `~/Library/Application Support/Antigravity`
+/// for auth-state files (`credential-user-scope`, `app_storage.json`). Kept
+/// completely separate from `AntigravityActivity.monitor` so sign-in/sign-out
+/// detection is immediate (including deletions via `AuthLogout`) without ever
+/// advancing `lastWriteAt` or waking 2-minute live polling while idle.
+final class AntigravityAuthMonitor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stream: FSEventStreamRef?
+    private var watchedPaths: [String] = []
+    private let queue = DispatchQueue(label: "org.agentseal.codeburn.antigravity-auth", qos: .utility)
+    private var _onAuthChange: (@Sendable (_ path: String, _ at: Date) -> Void)?
+
+    var onAuthChange: (@Sendable (_ path: String, _ at: Date) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onAuthChange
+        }
+        set {
+            lock.lock()
+            _onAuthChange = newValue
+            lock.unlock()
+        }
+    }
+
+    static func watchedDirectories(homeDirectory: String = NSHomeDirectory()) -> [String] {
+        let dir = (homeDirectory as NSString)
+            .appendingPathComponent("Library/Application Support/Antigravity")
+        return FileManager.default.fileExists(atPath: dir) ? [dir] : []
+    }
+
+    static func isAuthStatePath(_ path: String) -> Bool {
+        let filename = (path as NSString).lastPathComponent.lowercased()
+        return filename == "credential-user-scope"
+            || filename.hasPrefix("credential-user-scope.")
+            || filename == "app_storage.json"
+            || filename.hasPrefix("app_storage.json.")
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start(paths: [String] = AntigravityAuthMonitor.watchedDirectories()) {
+        var streamsToRelease: [FSEventStreamRef] = []
+        defer {
+            for old in streamsToRelease {
+                Self.tearDownStream(old)
+            }
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        let existing = paths.filter { FileManager.default.fileExists(atPath: $0) }
+        guard !existing.isEmpty, existing != watchedPaths || stream == nil else { return }
+        if let previous = detachStreamLocked() {
+            streamsToRelease.append(previous)
+        }
+
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: { raw in
+                guard let raw else { return nil }
+                _ = Unmanaged<AntigravityAuthMonitor>.fromOpaque(raw).retain()
+                return raw
+            },
+            release: { raw in
+                guard let raw else { return }
+                Unmanaged<AntigravityAuthMonitor>.fromOpaque(raw).release()
+            },
+            copyDescription: nil
+        )
+        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
+            guard let info else { return }
+            let monitor = Unmanaged<AntigravityAuthMonitor>.fromOpaque(info).takeUnretainedValue()
+            let names = Unmanaged<CFArray>.fromOpaque(paths).takeUnretainedValue() as? [String] ?? []
+            let relevantFlags = kFSEventStreamEventFlagItemCreated
+                | kFSEventStreamEventFlagItemModified
+                | kFSEventStreamEventFlagItemRemoved
+                | kFSEventStreamEventFlagItemRenamed
+            let now = Date()
+            var seen = Set<String>()
+            for index in 0..<count {
+                let flag = Int(flags[index])
+                guard (flag & relevantFlags) != 0 else { continue }
+                let name = index < names.count ? names[index] : ""
+                if !name.isEmpty, AntigravityAuthMonitor.isAuthStatePath(name), seen.insert(name).inserted {
+                    monitor.notify(path: name, at: now)
+                }
+            }
+        }
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagIgnoreSelf
+        )
+        guard let created = FSEventStreamCreate(
+            kCFAllocatorDefault,
+            callback,
+            &context,
+            existing as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            1.0,
+            flags
+        ) else { return }
+        FSEventStreamSetDispatchQueue(created, queue)
+        guard FSEventStreamStart(created) else {
+            streamsToRelease.append(created)
+            return
+        }
+        stream = created
+        watchedPaths = existing
+    }
+
+    func stop() {
+        lock.lock()
+        let streamToRelease = detachStreamLocked()
+        lock.unlock()
+        Self.tearDownStream(streamToRelease)
+    }
+
+    private func notify(path: String, at date: Date) {
+        lock.lock()
+        let callback = _onAuthChange
+        lock.unlock()
+        callback?(path, date)
+    }
+
+    private func detachStreamLocked() -> FSEventStreamRef? {
+        let current = stream
+        stream = nil
+        watchedPaths = []
+        return current
+    }
+
+    private static func tearDownStream(_ stream: FSEventStreamRef?) {
+        guard let stream else { return }
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+    }
+}
+
+/// Serializes and debounces Antigravity FSEvents + interactive account checks
+/// so bursty WAL writes or concurrent wake/open hooks never spawn overlapping
+/// `security` / `ps` probes, while catching account switches and sign-out
+/// recoveries immediately.
+actor AntigravityActivityAttributor {
+    private let minIntervalPerPath: TimeInterval
+    private let detectAccount: @Sendable () async -> (email: String, source: String)?
+    private var lastHandledByPath: [String: Date] = [:]
+    private var inFlight = false
+    private var reconcileInFlight = false
+    private var reconcilePending: (source: String, at: Date)?
+    private var reconcilePendingWaiters: [CheckedContinuation<Bool, Never>] = []
+    private var pendingEvent: (path: String, at: Date)?
+
+    init(
+        minIntervalPerPath: TimeInterval = 2.0,
+        detectAccount: @escaping @Sendable () async -> (email: String, source: String)? = {
+            await AntigravitySubscriptionService.detectActiveAccountEmail()
+        }
+    ) {
+        self.minIntervalPerPath = minIntervalPerPath
+        self.detectAccount = detectAccount
+    }
+
+    private static func reconcileSourcePriority(_ source: String) -> Int {
+        switch source {
+        case "auth": return 4
+        case "wake": return 3
+        case "view": return 2
+        case "activation": return 1
+        default: return 0
+        }
+    }
+
+    func handleFileWrite(
+        path: String,
+        at: Date,
+        store: AppStore,
+        onAccountRefreshTriggered: (@Sendable @MainActor () -> Void)? = nil
+    ) async {
+        if let previous = lastHandledByPath[path], at.timeIntervalSince(previous) < minIntervalPerPath {
+            return
+        }
+        if inFlight {
+            pendingEvent = (path, at)
+            return
+        }
+        lastHandledByPath[path] = at
+        if lastHandledByPath.count > 256 {
+            let cutoff = at.addingTimeInterval(-max(minIntervalPerPath * 10, 60))
+            lastHandledByPath = lastHandledByPath.filter { $0.value >= cutoff }
+        }
+        inFlight = true
+        await processFileWrite(path: path, at: at, store: store, onAccountRefreshTriggered: onAccountRefreshTriggered)
+        while let next = pendingEvent {
+            pendingEvent = nil
+            if let previous = lastHandledByPath[next.path],
+               next.at.timeIntervalSince(previous) < minIntervalPerPath {
+                continue
+            }
+            lastHandledByPath[next.path] = next.at
+            await processFileWrite(path: next.path, at: next.at, store: store, onAccountRefreshTriggered: onAccountRefreshTriggered)
+        }
+        inFlight = false
+    }
+
+    /// Runs a fast local account check (`detectActiveAccountEmail`, ~10ms, zero
+    /// network) and reconciles the store if the active account changed, signed
+    /// back in from `.noCredentials`, or signed out while active/loading/failing.
+    /// Concurrent callers coalesce into one follow-up pass (keeping the highest-
+    /// priority source) so auth-change events are never silently dropped.
+    /// Returns `true` when the caller should immediately refresh live quota.
+    func reconcileActiveAccount(
+        source: String,
+        at: Date,
+        store: AppStore
+    ) async -> Bool {
+        if reconcileInFlight {
+            if let existing = reconcilePending {
+                let winningSource = Self.reconcileSourcePriority(source) >= Self.reconcileSourcePriority(existing.source)
+                    ? source
+                    : existing.source
+                reconcilePending = (source: winningSource, at: max(existing.at, at))
+            } else {
+                reconcilePending = (source: source, at: at)
+            }
+            return await withCheckedContinuation { continuation in
+                reconcilePendingWaiters.append(continuation)
+            }
+        }
+        reconcileInFlight = true
+        var anyChanged = await runReconcilePass(source: source, at: at, store: store)
+        while let next = reconcilePending {
+            reconcilePending = nil
+            let waiters = reconcilePendingWaiters
+            reconcilePendingWaiters.removeAll()
+            let passChanged = await runReconcilePass(source: next.source, at: next.at, store: store)
+            anyChanged = anyChanged || passChanged
+            for waiter in waiters {
+                waiter.resume(returning: passChanged)
+            }
+        }
+        reconcileInFlight = false
+        return anyChanged
+    }
+
+    private func runReconcilePass(
+        source: String,
+        at: Date,
+        store: AppStore
+    ) async -> Bool {
+        let state = await MainActor.run {
+            (
+                loadState: store.antigravityLoadState,
+                activeId: store.activeAntigravityAccountId,
+                hasLiveUsage: store.antigravityUsage != nil,
+                accountStore: store.antigravityAccountStore
+            )
+        }
+        guard state.loadState != .notBootstrapped else { return false }
+
+        guard let detected = await detectAccount() else {
+            // No Keychain/local sign-in found: if the store still believes it's
+            // active, loading, transiently failing, or holding live usage,
+            // refresh so it transitions cleanly to `.noCredentials`.
+            if state.hasLiveUsage { return true }
+            switch state.loadState {
+            case .loaded, .loading, .transientFailure:
+                return true
+            case .bootstrapping:
+                return source == "auth"
+            case .notBootstrapped, .dormant, .noCredentials, .failed, .terminalFailure:
+                return false
+            }
+        }
+
+        guard let observedId = await state.accountStore.recordActivityObservation(
+            email: detected.email,
+            source: source,
+            cascadeId: nil,
+            at: at
+        ) else { return false }
+
+        let recoveredFromSignedOut: Bool = {
+            if case .noCredentials = state.loadState { return true }
+            return false
+        }()
+        let switchedAccount = observedId != state.activeId
+
+        if switchedAccount || recoveredFromSignedOut {
+            await store.handleAntigravityActivityAccountChange(
+                observedId: observedId,
+                previousActiveId: state.activeId
+            )
+            return true
+        }
+        await store.loadAntigravityAccountsRegistry()
+        return false
+    }
+
+    private func processFileWrite(
+        path: String,
+        at: Date,
+        store: AppStore,
+        onAccountRefreshTriggered: (@Sendable @MainActor () -> Void)?
+    ) async {
+        guard let detected = await detectAccount() else { return }
+        let cascadeId = AntigravityActivity.cascadeId(fromPath: path)
+        let state = await MainActor.run {
+            (
+                loadState: store.antigravityLoadState,
+                activeId: store.activeAntigravityAccountId,
+                accountStore: store.antigravityAccountStore
+            )
+        }
+        guard let observedId = await state.accountStore.recordActivityObservation(
+            email: detected.email,
+            source: "activity",
+            cascadeId: cascadeId,
+            at: at
+        ) else { return }
+
+        let recoveredFromSignedOut: Bool = {
+            if case .noCredentials = state.loadState { return true }
+            return false
+        }()
+
+        if observedId != state.activeId || recoveredFromSignedOut {
+            await store.handleAntigravityActivityAccountChange(
+                observedId: observedId,
+                previousActiveId: state.activeId
+            )
+            if state.loadState != .notBootstrapped {
+                await MainActor.run { onAccountRefreshTriggered?() }
+                _ = await store.refreshAntigravityReportingSuccess(supersedeInFlight: true)
+            }
+        } else {
+            await store.loadAntigravityAccountsRegistry()
+        }
+    }
+}
 private let statusItemWidth: CGFloat = NSStatusItem.variableLength
 private let popoverWidth: CGFloat = 360
 private let popoverHeight: CGFloat = 660
@@ -86,6 +431,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
     private var codexQuotaRefreshTask: Task<Bool, Never>?
     private var refreshLoopHeartbeatAt: Date = .distantPast
     private var providerSettingsObserver: NSObjectProtocol?
+    private var appActivationObserver: NSObjectProtocol?
+    private let antigravityActivityAttributor = AntigravityActivityAttributor()
+    private let antigravityAuthMonitor = AntigravityAuthMonitor()
+    private var lastAntigravityAccountCheckAt: Date?
 
     func applicationWillTerminate(_ notification: Notification) {
         // Bounded by its own timeout, so a slow network can never hold up quit.
@@ -98,9 +447,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         stopStatusItemPlacementRecovery()
         capacityDockController?.stop()
         capacityDockController = nil
+        AntigravityActivity.monitor.onFileWrite = nil
+        AntigravityActivity.monitor.stop()
+        antigravityAuthMonitor.onAuthChange = nil
+        antigravityAuthMonitor.stop()
         if let providerSettingsObserver {
             NotificationCenter.default.removeObserver(providerSettingsObserver)
             self.providerSettingsObserver = nil
+        }
+        if let appActivationObserver {
+            NotificationCenter.default.removeObserver(appActivationObserver)
+            self.appActivationObserver = nil
         }
         if let monitor = rightClickMonitor {
             NSEvent.removeMonitor(monitor)
@@ -152,8 +509,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         // Claude session numbers: watch for transcript writes, carry the old
         // snapshot history into the reading log once, then load the report.
         ClaudeActivityMonitor.shared.start()
+        AntigravityActivity.monitor.onFileWrite = { [weak self, antigravityActivityAttributor, store] path, at in
+            Task {
+                await antigravityActivityAttributor.handleFileWrite(
+                    path: path,
+                    at: at,
+                    store: store,
+                    onAccountRefreshTriggered: { [weak self] in
+                        self?.lastAntigravityRefreshAt = Date()
+                    }
+                )
+            }
+        }
         AntigravityActivity.monitor.start(paths: AntigravityActivity.watchedDirectories())
+        antigravityAuthMonitor.onAuthChange = { [weak self] _, at in
+            Task { @MainActor [weak self] in
+                self?.reconcileAntigravityAccountIfChanged(source: "auth", at: at)
+            }
+        }
+        antigravityAuthMonitor.start()
         Task { [store] in
+            await store.loadAntigravityAccountsRegistry()
             await ClaudeLimitReadingLog.shared.importSnapshotsIfNeeded()
             await store.refreshClaudeLimits(force: true)
         }
@@ -233,6 +609,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.recoverRefreshPipelineAfterInterruption(resetLoading: true, reason: "wake")
+                self?.reconcileAntigravityAccountIfChanged(source: "wake")
                 self?.startStatusItemPlacementRecovery()
             }
         }
@@ -244,7 +621,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.recoverRefreshPipelineAfterInterruption(resetLoading: true, reason: "screen wake")
+                self?.reconcileAntigravityAccountIfChanged(source: "wake")
                 self?.startStatusItemPlacementRecovery()
+            }
+        }
+
+        appActivationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reconcileAntigravityAccountIfChanged(source: "activation")
             }
         }
 
@@ -872,16 +1260,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         return result
     }
 
+    /// Fast (~10ms, zero-network) check for Antigravity sign-in/sign-out/account
+    /// switches. Bypasses the 30s view-refresh cooldown when a change or sign-in
+    /// recovery is detected.
+    @MainActor
+    private func reconcileAntigravityAccountIfChanged(source: String, at now: Date = Date()) {
+        guard store.antigravityLoadState != .notBootstrapped else { return }
+        antigravityAuthMonitor.start()
+        Task { [weak self] in
+            guard let self else { return }
+            let changed = await self.antigravityActivityAttributor.reconcileActiveAccount(
+                source: source,
+                at: now,
+                store: self.store
+            )
+            guard changed else { return }
+            self.lastAntigravityRefreshAt = Date()
+            _ = await self.store.refreshAntigravityReportingSuccess(supersedeInFlight: true)
+        }
+    }
+
+    /// Pure decision helper for whether opening the popover or Antigravity Plan
+    /// should trigger a live quota fetch after local account reconciliation.
+    static func shouldRefreshAntigravityForViewing(
+        accountChanged: Bool,
+        loadState: SubscriptionLoadState,
+        hasLiveUsage: Bool,
+        lastRefreshAt: Date?,
+        now: Date
+    ) -> Bool {
+        if loadState == .notBootstrapped { return false }
+        if accountChanged { return true }
+        // Manual-cadence launch can leave Antigravity `.dormant` even when a
+        // persisted accounts registry exists; viewing Plan must bootstrap it
+        // instead of stalling on "Loading Antigravity quota...".
+        if loadState == .dormant && !hasLiveUsage { return true }
+        return hasLiveUsage
+            && now.timeIntervalSince(lastRefreshAt ?? .distantPast) >= interactiveQuotaRefreshFloorSeconds
+    }
+
     /// Reads Antigravity quota when someone looks at it (the popover opening,
-    /// the Antigravity tab appearing), at most once per 30 seconds. The
-    /// background tick only reads it once per quota cadence, minutes apart,
-    /// so without this the Plan tab showed a reading from launch.
+    /// the Antigravity tab appearing), at most once per 30 seconds — UNLESS a
+    /// fast local Keychain/server check detects an account switch or sign-in
+    /// recovery, which bypasses the cooldown immediately.
     @MainActor
     func refreshAntigravityForViewingIfDue(now: Date = Date()) {
-        guard store.antigravityUsage != nil, store.antigravityLoadState != .notBootstrapped else { return }
-        guard now.timeIntervalSince(lastAntigravityRefreshAt ?? .distantPast) >= interactiveQuotaRefreshFloorSeconds else { return }
-        lastAntigravityRefreshAt = now
-        Task { [store] in _ = await store.refreshAntigravityReportingSuccess() }
+        guard store.antigravityLoadState != .notBootstrapped else { return }
+        antigravityAuthMonitor.start()
+        Task { [weak self] in
+            guard let self else { return }
+            let changed = await self.antigravityActivityAttributor.reconcileActiveAccount(
+                source: "view",
+                at: now,
+                store: self.store
+            )
+            // Re-evaluate age & dormant state AFTER reconciliation so concurrent
+            // popoverDidShow / handleButtonClick / Plan.task callers never stack
+            // duplicate refreshes.
+            let checkNow = Date()
+            guard Self.shouldRefreshAntigravityForViewing(
+                accountChanged: changed,
+                loadState: self.store.antigravityLoadState,
+                hasLiveUsage: self.store.antigravityUsage != nil,
+                lastRefreshAt: self.lastAntigravityRefreshAt,
+                now: checkNow
+            ) else { return }
+            self.lastAntigravityRefreshAt = checkNow
+            _ = await self.store.refreshAntigravityReportingSuccess(supersedeInFlight: changed)
+        }
     }
 
     private func refreshLiveQuotaProgressForPopoverOpen() {
@@ -1007,6 +1453,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         Task { [store] in _ = await store.refreshAntigravityReportingSuccess() }
     }
 
+    /// Pure gate for the 60s background Keychain/`ps` account-switch poll:
+    /// skipped on Manual cadence and skipped when Antigravity has neither been
+    /// observed/connected nor installed on this Mac.
+    static func shouldRunAntigravityAccountSwitchCheck(
+        cadence: SubscriptionRefreshCadence,
+        loadState: SubscriptionLoadState,
+        hasLiveUsage: Bool,
+        hasObservedAccounts: Bool,
+        hasInstalledAntigravity: Bool,
+        lastCheckAt: Date?,
+        now: Date
+    ) -> Bool {
+        guard cadence != .manual else { return false }
+        guard loadState != .notBootstrapped else { return false }
+        guard hasLiveUsage || hasObservedAccounts || hasInstalledAntigravity else { return false }
+        let shouldWatch: Bool = {
+            if hasLiveUsage || hasObservedAccounts { return true }
+            if case .noCredentials = loadState { return true }
+            return false
+        }()
+        guard shouldWatch else { return false }
+        return now.timeIntervalSince(lastCheckAt ?? .distantPast) >= antigravityAccountCheckIntervalSeconds
+    }
+
+    /// Periodic (~60s when awake) lightweight local Keychain check so account
+    /// switches via `agy` or browser (or recovery from transient `.noCredentials`
+    /// mid-sign-out) are picked up automatically even without Application Support
+    /// FSEvents or manual Reconnect.
+    private func runAntigravityAccountSwitchCheckIfDue(now: Date = Date()) {
+        antigravityAuthMonitor.start()
+        let hasInstalledAntigravity = !AntigravityInstall.oauthBinaryPaths().isEmpty
+            || !AntigravityActivity.watchedDirectories().isEmpty
+            || !AntigravityAuthMonitor.watchedDirectories().isEmpty
+        guard Self.shouldRunAntigravityAccountSwitchCheck(
+            cadence: SubscriptionRefreshCadence.current,
+            loadState: store.antigravityLoadState,
+            hasLiveUsage: store.antigravityUsage != nil,
+            hasObservedAccounts: !store.antigravityAccountsRegistry.accounts.isEmpty,
+            hasInstalledAntigravity: hasInstalledAntigravity,
+            lastCheckAt: lastAntigravityAccountCheckAt,
+            now: now
+        ) else { return }
+        lastAntigravityAccountCheckAt = now
+        reconcileAntigravityAccountIfChanged(source: "poll", at: now)
+    }
+
     private func runRefreshLoopTick(reason: String, forcePayload: Bool = false, forceQuota: Bool = false) {
         refreshLoopHeartbeatAt = Date()
         runClaudeLiveReadingIfDue()
@@ -1016,6 +1508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         // for hours (#647). Asked live rather than latched from
         // screensDidSleep, so a missed wake notification cannot strand it.
         if !forcePayload && CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return }
+        runAntigravityAccountSwitchCheckIfDue()
         let hadForceRefreshInFlight = forceRefreshTask != nil
         let clearedStaleForceRefresh = clearStaleForceRefreshIfNeeded()
         let clearedStaleStatusRefresh = clearStaleStatusPayloadRefreshIfNeeded()
@@ -1172,6 +1665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         lastGeminiRefreshAt = nil
         lastCopilotRefreshAt = nil
         lastAntigravityRefreshAt = nil
+        lastAntigravityAccountCheckAt = nil
         lastCapacityDockProviderRefreshAt = nil
         claudeQuotaFailureCount = 0
         nextClaudeQuotaRefreshAt = nil
@@ -2061,6 +2555,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
 
     func popoverShouldDetach(_ popover: NSPopover) -> Bool {
         false
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        refreshAntigravityForViewingIfDue()
     }
 
     func popoverDidClose(_ notification: Notification) {

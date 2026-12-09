@@ -873,6 +873,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "Warm sent on %@. The new window isn't showing yet.";
 "A 5-hour window is already running, so nothing was sent" = "A 5-hour window is already running, so nothing was sent";
 "The weekly limit is used up, so nothing was sent" = "The weekly limit is used up, so nothing was sent";
+"The signed-in Antigravity account changed, so nothing was sent" = "The signed-in Antigravity account changed, so nothing was sent";
 "Couldn't read Claude usage on %@, so nothing was sent" = "Couldn't read Claude usage on %@, so nothing was sent";
 "Claude Code isn't installed there" = "Claude Code isn't installed there";
 "Claude Code didn't answer" = "Claude Code didn't answer";
@@ -992,3 +993,35 @@
 "Session numbers" = "Session numbers";
 "Keep Antigravity session numbers live while Antigravity is working" = "Keep Antigravity session numbers live while Antigravity is working";
 "Checks your Antigravity quota every 2 minutes while the app, agy or the IDE is working and for 10 minutes after. Nothing runs while idle." = "Checks your Antigravity quota every 2 minutes while the app, agy or the IDE is working and for 10 minutes after. Nothing runs while idle.";
+
+/* Antigravity multi-account */
+"Account" = "Account";
+"Accounts" = "Accounts";
+"Accounts (view only)" = "Accounts (view only)";
+"Active" = "Active";
+"Alias (optional)" = "Alias (optional)";
+"All accounts" = "All accounts";
+"Antigravity account" = "Antigravity account";
+"Archive" = "Archive";
+"Archived" = "Archived";
+"Cached" = "Cached";
+"CodeBurn tracks observed Antigravity accounts locally so you can inspect past sessions and cached quota after switching sign-ins. Removing an account only clears CodeBurn's local cache; Antigravity is untouched." = "CodeBurn tracks observed Antigravity accounts locally so you can inspect past sessions and cached quota after switching sign-ins. Removing an account only clears CodeBurn's local cache; Antigravity is untouched.";
+"Earlier" = "Earlier";
+"Earlier (before tracking)" = "Earlier (before tracking)";
+"Last seen %@" = "Last seen %@";
+"Loading sessions…" = "Loading sessions…";
+"No Antigravity accounts observed yet. Sign in to Antigravity and CodeBurn will record each account automatically." = "No Antigravity accounts observed yet. Sign in to Antigravity and CodeBurn will record each account automatically.";
+"No quota snapshot cached for this account yet." = "No quota snapshot cached for this account yet.";
+"Past" = "Past";
+"Quota bars aren't available for logs recorded before account tracking." = "Quota bars aren't available for logs recorded before account tracking.";
+"Remove cached account?" = "Remove cached account?";
+"Rename" = "Rename";
+"Save" = "Save";
+"Signed in" = "Signed in";
+"Signed out of Antigravity" = "Signed out of Antigravity";
+"This only removes %@ from CodeBurn's local cache. Your Antigravity sign-in and conversations are untouched." = "This only removes %@ from CodeBurn's local cache. Your Antigravity sign-in and conversations are untouched.";
+"Viewing cached account" = "Viewing cached account";
+"Viewing cached account · Active: %@" = "Viewing cached account · Active: %@";
+"Viewing cached account — sign in to this account to warm" = "Viewing cached account — sign in to this account to warm";
+"Viewing pre-tracking logs" = "Viewing pre-tracking logs";
+"Viewing pre-tracking logs · Active: %@" = "Viewing pre-tracking logs · Active: %@";

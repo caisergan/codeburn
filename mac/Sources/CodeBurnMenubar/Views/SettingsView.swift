@@ -1707,6 +1707,7 @@ private struct AntigravitySettingsTab: View {
             Section(L("Connection")) {
                 AntigravityConnectionRow()
             }
+            AntigravityAccountsSettingsSection()
             Section(L("Session numbers")) {
                 Toggle(L("Keep Antigravity session numbers live while Antigravity is working"), isOn: $liveWhileActive)
                 Text(L("Checks your Antigravity quota every 2 minutes while the app, agy or the IDE is working and for 10 minutes after. Nothing runs while idle."))
@@ -1724,6 +1725,188 @@ private struct AntigravitySettingsTab: View {
         }
         .formStyle(.grouped)
         .padding()
+    }
+}
+
+private struct AntigravityAccountsSettingsSection: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var renamingAccountId: String?
+    @State private var renameDraft: String = ""
+    @State private var accountPendingRemoval: AntigravityAccountStore.AccountRecord?
+
+    private var activeId: String? {
+        store.activeAntigravityAccountId
+    }
+
+    private var warningForeground: Color {
+        let scheme: QuotaWarningPalette.Scheme = colorScheme == .dark ? .dark : .light
+        let rgb = QuotaWarningPalette.foreground(.warning, scheme)
+        return Color(.sRGB, red: rgb.red, green: rgb.green, blue: rgb.blue)
+    }
+
+    private var sortedAccounts: [AntigravityAccountStore.AccountRecord] {
+        let currentActiveId = activeId
+        return store.antigravityAccountsRegistry.accounts.values.sorted { lhs, rhs in
+            let lhsActive = lhs.id == currentActiveId
+            let rhsActive = rhs.id == currentActiveId
+            if lhsActive != rhsActive { return lhsActive }
+            if lhs.lastSeenAt != rhs.lastSeenAt { return lhs.lastSeenAt > rhs.lastSeenAt }
+            let cmp = lhs.email.localizedCaseInsensitiveCompare(rhs.email)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .short
+        return f
+    }()
+
+    private func lastSeenText(_ date: Date) -> String {
+        Self.relativeDateFormatter.locale = L10n.activeLocale
+        return L("Last seen %@", Self.relativeDateFormatter.localizedString(for: date, relativeTo: Date()))
+    }
+
+    private func detailLine(for record: AntigravityAccountStore.AccountRecord) -> String {
+        var parts: [String] = []
+        if let plan = record.plan?.trimmingCharacters(in: .whitespacesAndNewlines), !plan.isEmpty {
+            parts.append(plan)
+        }
+        parts.append(lastSeenText(record.lastSeenAt))
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        Section {
+            if sortedAccounts.isEmpty {
+                Text(L("No Antigravity accounts observed yet. Sign in to Antigravity and CodeBurn will record each account automatically."))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(sortedAccounts) { record in
+                    let isActive = record.id == activeId
+                    let isRenaming = renamingAccountId == record.id
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .center, spacing: 10) {
+                            Circle()
+                                .fill(isActive ? Theme.semanticSuccess : Theme.semanticWarning)
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    if let label = record.label, !label.isEmpty {
+                                        Text(label)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Text(record.email)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    } else {
+                                        Text(record.email)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Text(isActive ? L("Signed in") : L("Cached"))
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .fixedSize()
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(
+                                            Capsule()
+                                                .fill(isActive
+                                                    ? Theme.semanticSuccess.opacity(0.16)
+                                                    : Theme.semanticWarning.opacity(0.18))
+                                        )
+                                        .foregroundStyle(isActive ? Theme.semanticSuccess : warningForeground)
+                                }
+                                Text(detailLine(for: record))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Spacer(minLength: 6)
+                            if !isRenaming {
+                                Button(L("Rename")) {
+                                    renamingAccountId = record.id
+                                    renameDraft = record.label ?? ""
+                                }
+                                .controlSize(.small)
+                                if !isActive {
+                                    Button(L("Remove"), role: .destructive) {
+                                        accountPendingRemoval = record
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+
+                        if isRenaming {
+                            HStack(spacing: 6) {
+                                TextField(L("Alias (optional)"), text: $renameDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit { commitRename(id: record.id) }
+                                Button(L("Save")) {
+                                    commitRename(id: record.id)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                Button(L("Cancel")) {
+                                    renamingAccountId = nil
+                                    renameDraft = ""
+                                }
+                                .controlSize(.small)
+                            }
+                            .padding(.leading, 18)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } header: {
+            Text(L("Accounts"))
+        } footer: {
+            Text(L("CodeBurn tracks observed Antigravity accounts locally so you can inspect past sessions and cached quota after switching sign-ins. Removing an account only clears CodeBurn's local cache; Antigravity is untouched."))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .task {
+            await store.loadAntigravityAccountsRegistry()
+        }
+        .confirmationDialog(
+            L("Remove cached account?"),
+            isPresented: Binding(
+                get: { accountPendingRemoval != nil },
+                set: { if !$0 { accountPendingRemoval = nil } }
+            ),
+            presenting: accountPendingRemoval
+        ) { record in
+            Button(L("Remove"), role: .destructive) {
+                let targetId = record.id
+                accountPendingRemoval = nil
+                Task { await store.removeAntigravityAccount(id: targetId) }
+            }
+            Button(L("Cancel"), role: .cancel) {
+                accountPendingRemoval = nil
+            }
+        } message: { record in
+            Text(L("This only removes %@ from CodeBurn's local cache. Your Antigravity sign-in and conversations are untouched.", record.email))
+        }
+    }
+
+    private func commitRename(id: String) {
+        let draft = renameDraft
+        renamingAccountId = nil
+        renameDraft = ""
+        Task {
+            await store.renameAntigravityAccount(id: id, label: draft)
+        }
     }
 }
 
@@ -1787,8 +1970,17 @@ private struct AntigravityConnectionRow: View {
     private var stateDetail: String {
         switch store.antigravityLoadState {
         case .loaded:
-            if let plan = store.antigravityUsage?.plan {
-                return L("Plan: %@", plan)
+            let email = AntigravityAccountIdentity.cleanEmail(store.antigravityUsage?.accountEmail)
+            let plan = store.antigravityUsage?.plan?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanPlan = (plan?.isEmpty == false) ? plan : nil
+            if let email, let cleanPlan {
+                return "\(email) · \(cleanPlan)"
+            }
+            if let email {
+                return email
+            }
+            if let cleanPlan {
+                return L("Plan: %@", cleanPlan)
             }
             return L("Live Antigravity quota tracked.")
         case .terminalFailure:

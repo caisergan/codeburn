@@ -26,8 +26,36 @@ enum AntigravityRemoteQuota {
     static let tokenEndpoint = "https://oauth2.googleapis.com/token"
     static let keychainService = "gemini"
     static let keychainAccount = "antigravity"
+    static let unifiedKeychainAccount = "antigravity-unified"
     /// A token this close to expiry is renewed first.
     static let expiryMargin: TimeInterval = 120
+
+    enum KeychainReadOutcome: Equatable, Sendable {
+        case found(String)
+        case notFound
+        case unavailable
+    }
+
+    static func readKeychainOutcome(
+        service: String = keychainService,
+        account: String = keychainAccount
+    ) async -> KeychainReadOutcome {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = ["find-generic-password", "-s", service, "-a", account, "-w"]
+        guard let result = try? await DataClient.runProcess(process, timeoutSeconds: 10, label: "antigravity keychain") else {
+            return .unavailable
+        }
+        if result.exitCode == 0 {
+            let value = String(decoding: result.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? .notFound : .found(value)
+        }
+        // `security find-generic-password` exits 44 (errSecItemNotFound) when the item is absent.
+        if result.exitCode == 44 {
+            return .notFound
+        }
+        return .unavailable
+    }
 
     enum FetchError: Error, Equatable {
         /// No Antigravity sign-in in the keychain.
@@ -45,6 +73,14 @@ enum AntigravityRemoteQuota {
         let accessToken: String
         let refreshToken: String?
         let expiry: Date?
+        let email: String?
+
+        init(accessToken: String, refreshToken: String?, expiry: Date?, email: String? = nil) {
+            self.accessToken = accessToken
+            self.refreshToken = refreshToken
+            self.expiry = expiry
+            self.email = email
+        }
     }
 
     struct OAuthClient: Equatable, Sendable {
@@ -67,13 +103,10 @@ enum AntigravityRemoteQuota {
 
         static let live = Deps(
             readKeychain: {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-                process.arguments = ["find-generic-password", "-s", keychainService, "-a", keychainAccount, "-w"]
-                guard let result = try? await DataClient.runProcess(process, timeoutSeconds: 10, label: "antigravity keychain"),
-                      result.exitCode == 0 else { return nil }
-                let value = String(decoding: result.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                return value.isEmpty ? nil : value
+                if case let .found(value) = await readKeychainOutcome(service: keychainService, account: keychainAccount) {
+                    return value
+                }
+                return nil
             },
             binaries: {
                 AntigravityInstall.oauthBinaryPaths().compactMap {
@@ -107,7 +140,20 @@ enum AntigravityRemoteQuota {
         let token = root["token"] as? [String: Any] ?? root
         guard let access = token["access_token"] as? String, !access.isEmpty else { return nil }
         let refresh = (token["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        return Grant(accessToken: access, refreshToken: refresh, expiry: parseDate(token["expiry"]))
+        let email = AntigravityAccountIdentity.cleanEmail(root["id_token_email"])
+        return Grant(accessToken: access, refreshToken: refresh, expiry: parseDate(token["expiry"]), email: email)
+    }
+
+    /// Reads and parses the Antigravity login keychain grant with zero network calls.
+    static func readGrant(deps: Deps = .live) async -> Grant? {
+        guard let raw = await deps.readKeychain() else { return nil }
+        return parseGrant(raw)
+    }
+
+    /// Reads the signed-in Antigravity email directly from the login keychain
+    /// grant with zero network calls and no binary scanning.
+    static func readActiveAccountEmail(deps: Deps = .live) async -> String? {
+        await readGrant(deps: deps)?.email
     }
 
     private static func base64Decode(_ value: String) -> Data? {
@@ -354,12 +400,16 @@ enum AntigravityRemoteQuota {
         let parsed = try? JSONSerialization.jsonObject(with: quotaData)
         let windows = AntigravitySubscriptionService.decodeSummary(parsed)
         guard !windows.isEmpty else { throw FetchError.http(quotaResponse.statusCode) }
+        let accountEmail = grant.email
+        let accountId = accountEmail.map(AntigravityAccountIdentity.accountId(forEmail:))
         return AntigravityUsage(
             details: windows.sorted { $0.usedPercent > $1.usedPercent },
             plan: planFromLoadCodeAssist(assist),
             fetchedAt: deps.now(),
             groups: AntigravitySubscriptionService.decodeGroups(parsed),
-            source: .remote
+            source: .remote,
+            accountEmail: accountEmail,
+            accountId: accountId
         )
     }
 }

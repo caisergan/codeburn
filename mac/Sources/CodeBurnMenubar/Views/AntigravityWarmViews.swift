@@ -8,24 +8,63 @@ import SwiftUI
 
 struct AntigravityWarmButton: View {
     let usage: AntigravityUsage
+    var isActiveAccount: Bool = true
 
     var warmer: AntigravityWarmer = .shared
+
+    static func canTriggerWarm(
+        isActiveAccount: Bool,
+        idleGroupCount: Int,
+        isWarming: Bool
+    ) -> Bool {
+        isActiveAccount && idleGroupCount > 0 && !isWarming
+    }
+
+    static func tooltipText(
+        isActiveAccount: Bool,
+        isWarming: Bool,
+        selectedGroupsEmpty: Bool,
+        idleGroupNames: [String]
+    ) -> String {
+        if !isActiveAccount {
+            return L("Viewing cached account — sign in to this account to warm")
+        }
+        if isWarming { return L("Warming…") }
+        if selectedGroupsEmpty {
+            return L("Pick a group to warm in Settings › Antigravity › Window Warmer.")
+        }
+        if idleGroupNames.isEmpty {
+            return L("Every group you warm already has a 5-hour window running, or its weekly limit is used up.")
+        }
+        return L("Start a 5-hour window now for %@, with one short message from agy", idleGroupNames.joined(separator: ", "))
+    }
 
     var body: some View {
         if warmer.canWarm {
             let idle = warmer.idleGroups(in: usage)
-            let enabled = !idle.isEmpty && !warmer.isWarming
+            let enabled = Self.canTriggerWarm(
+                isActiveAccount: isActiveAccount,
+                idleGroupCount: idle.count,
+                isWarming: warmer.isWarming
+            )
+            let showSpinner = isActiveAccount && warmer.isWarming
+            let helpText = Self.tooltipText(
+                isActiveAccount: isActiveAccount,
+                isWarming: warmer.isWarming,
+                selectedGroupsEmpty: warmer.prefs.groups.isEmpty,
+                idleGroupNames: idle.map(\.name)
+            )
             Button {
                 guard enabled else { return }
                 Task { await warmer.warmNow() }
             } label: {
                 HStack(spacing: 3) {
-                    if warmer.isWarming {
+                    if showSpinner {
                         ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: 9, height: 9)
                     } else {
                         Image(systemName: "flame.fill").font(.system(size: 8.5, weight: .semibold))
                     }
-                    Text(warmer.isWarming ? L("Warming…") : L("Warm"))
+                    Text(showSpinner ? L("Warming…") : L("Warm"))
                         .font(.system(size: 10.5, weight: .semibold))
                 }
                 .padding(.horizontal, 7)
@@ -38,21 +77,10 @@ struct AntigravityWarmButton: View {
             }
             .buttonStyle(.plain)
             // Not `.disabled`: a disabled control shows no tooltip.
-            .help(tooltip(idle: idle))
+            .help(helpText)
             .accessibilityLabel(L("Warm"))
-            .accessibilityHint(tooltip(idle: idle))
+            .accessibilityHint(helpText)
         }
-    }
-
-    private func tooltip(idle: [AntigravityUsage.Group]) -> String {
-        if warmer.isWarming { return L("Warming…") }
-        if warmer.prefs.groups.isEmpty {
-            return L("Pick a group to warm in Settings › Antigravity › Window Warmer.")
-        }
-        if idle.isEmpty {
-            return L("Every group you warm already has a 5-hour window running, or its weekly limit is used up.")
-        }
-        return L("Start a 5-hour window now for %@, with one short message from agy", idle.map(\.name).joined(separator: ", "))
     }
 }
 

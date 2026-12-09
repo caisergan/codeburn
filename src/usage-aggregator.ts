@@ -1,9 +1,18 @@
 import { homedir } from 'node:os'
 import { CATEGORY_LABELS, type ProjectSummary, type SessionSummary, type TaskCategory, type DateRange } from './types.js'
 import { behavioralCallWeight } from './behavioral-weight.js'
-import { type PeriodData, type ProviderCost, type BreakdownArrays, type MenubarPayload, type ClaudeConfigSelector, type HydrationState, buildMenubarPayload } from './menubar-json.js'
+import { type PeriodData, type ProviderCost, type BreakdownArrays, type MenubarPayload, type ClaudeConfigSelector, type AntigravityAccountSelector, type AntigravityAccountSelectorOption, type HydrationState, buildMenubarPayload } from './menubar-json.js'
 import { type SessionCountBasis } from './session-count-label.js'
-import { parseAllSessions, filterProjectsByName, mergeProjectSplits, filterProjectsByDays, filterProjectsByClaudeConfigSource, filterProjectsByDateRange, isSessionHydrationComplete, makeProjectFilter, type ProjectFilterTarget, sessionHydrationSnapshot } from './parser.js'
+import { parseAllSessions, filterProjectsByName, mergeProjectSplits, filterProjectsByDays, filterProjectsByClaudeConfigSource, filterProjectsByAntigravityAccount, filterProjectsByDateRange, isSessionHydrationComplete, makeProjectFilter, type ProjectFilterTarget, sessionHydrationSnapshot } from './parser.js'
+import {
+  ANTIGRAVITY_LEGACY_ACCOUNT_ID,
+  buildAntigravityAttributionIndex,
+  hasTrackedAntigravityAccounts,
+  readAntigravityAccounts,
+  readAntigravityTimeline,
+  resolveAntigravityAccountRoster,
+} from './antigravity-accounts.js'
+import { readAntigravityReadingLog, type AntigravityReading } from './antigravity-limits.js'
 type ProjectFilter = (entry: ProjectFilterTarget) => boolean
 
 import { findUnpricedModels, getFlatRateModelsConfigHash, getLocalModelSavingsConfigHash, getPriceOverridesConfigHash, getShortModelName, isExpectedFreeModel, billableOutputTokens, modelRowKey } from './models.js'
@@ -297,6 +306,7 @@ export type AggregateOpts = {
   daysSelection?: { range: DateRange; label: string; days: Set<string> } | null
   optimize?: boolean
   claudeConfigSourceId?: string | null
+  antigravityAccountId?: string | null
   /// Build the granular per-bucket timeline (`history.timeline`). Defaults to
   /// true. The desktop app never renders it, so it passes `--no-timeline` to
   /// skip the buildGranularHistory pass on every menubar poll.
@@ -348,6 +358,107 @@ async function claudeConfigSelector(projects: ProjectSummary[], selectedId?: str
     }
   }
   return buildSelector(byId, selectedId)
+}
+
+type AntigravityAccountContext = {
+  attributeCall: (call: { at: number; cascadeId?: string }) => string
+  roster: ReturnType<typeof resolveAntigravityAccountRoster>
+  legacyReadings: AntigravityReading[]
+}
+
+async function loadAntigravityAccountContext(): Promise<AntigravityAccountContext | null> {
+  const [accountsFile, timeline, log] = await Promise.all([
+    readAntigravityAccounts(),
+    readAntigravityTimeline(),
+    readAntigravityReadingLog(),
+  ])
+  if (!hasTrackedAntigravityAccounts(accountsFile, timeline, log.readings)) return null
+  const { attributeCall } = buildAntigravityAttributionIndex({ timeline, readings: log.readings })
+  const roster = resolveAntigravityAccountRoster({ accountsFile, timeline, readings: log.readings })
+  const legacyReadings = log.readings
+    .filter(r => !r.account || r.account === ANTIGRAVITY_LEGACY_ACCOUNT_ID)
+    .sort((a, b) => a.at - b.at)
+  return { attributeCall, roster, legacyReadings }
+}
+
+function scanAntigravityLegacyCalls(
+  projects: ProjectSummary[],
+  attributeCall: (call: { at: number; cascadeId?: string }) => string,
+): { hasCalls: boolean; lastAt: number | null } {
+  let hasCalls = false
+  let lastAt: number | null = null
+  for (const project of projects) {
+    for (const session of project.sessions) {
+      const cascadeId = session.parentSessionId ?? session.sessionId
+      for (const turn of session.turns) {
+        for (const call of turn.assistantCalls) {
+          if (call.provider !== 'antigravity') continue
+          const at = Date.parse(call.timestamp)
+          if (!Number.isFinite(at)) continue
+          if (attributeCall({ at, cascadeId }) === ANTIGRAVITY_LEGACY_ACCOUNT_ID) {
+            hasCalls = true
+            if (lastAt === null || at > lastAt) lastAt = at
+          }
+        }
+      }
+    }
+  }
+  return { hasCalls, lastAt }
+}
+
+function buildAntigravityAccountSelector(
+  ctx: AntigravityAccountContext,
+  projects: ProjectSummary[],
+  selectedId?: string | null,
+): AntigravityAccountSelector | undefined {
+  const options: AntigravityAccountSelectorOption[] = ctx.roster.accounts.map(acc => ({
+    id: acc.id,
+    ...(acc.email ? { email: acc.email } : {}),
+    label: acc.label || acc.email || acc.id,
+    plan: acc.plan,
+    lastSeenAt: acc.lastSeenAt,
+    active: acc.active,
+  }))
+
+  const legacyCalls = scanAntigravityLegacyCalls(projects, ctx.attributeCall)
+  const includeLegacy = ctx.legacyReadings.length > 0
+    || legacyCalls.hasCalls
+    || selectedId === ANTIGRAVITY_LEGACY_ACCOUNT_ID
+
+  if (includeLegacy) {
+    let legacyPlan: string | null = null
+    for (let i = ctx.legacyReadings.length - 1; i >= 0; i--) {
+      const plan = ctx.legacyReadings[i]!.plan
+      if (plan) {
+        legacyPlan = plan
+        break
+      }
+    }
+    let maxLegacyMs = -Infinity
+    for (const r of ctx.legacyReadings) {
+      if (Number.isFinite(r.at) && r.at > maxLegacyMs) maxLegacyMs = r.at
+    }
+    if (legacyCalls.lastAt !== null && Number.isFinite(legacyCalls.lastAt) && legacyCalls.lastAt > maxLegacyMs) {
+      maxLegacyMs = legacyCalls.lastAt
+    }
+    const legacyLastSeenAt = Number.isFinite(maxLegacyMs) ? new Date(maxLegacyMs).toISOString() : null
+    options.push({
+      id: ANTIGRAVITY_LEGACY_ACCOUNT_ID,
+      label: 'Legacy',
+      plan: legacyPlan,
+      lastSeenAt: legacyLastSeenAt,
+      active: false,
+      isLegacy: true,
+    })
+  }
+
+  if (options.length === 0) return undefined
+  const validSelectedId = selectedId && options.some(o => o.id === selectedId) ? selectedId : null
+  return {
+    activeId: ctx.roster.activeAccountId,
+    selectedId: validSelectedId,
+    options,
+  }
 }
 
 /// `d.models` keys by the raw provider id (day-aggregator), same as
@@ -1676,8 +1787,12 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   let cacheDaysForPeriod: DailyEntry[] | null = null
   let sessionCountCacheDays: DailyEntry[] | null = null
   let claudeConfigs: ClaudeConfigSelector | undefined
+  let antigravityAccounts: AntigravityAccountSelector | undefined
+  let antigravityCtx: AntigravityAccountContext | null | undefined
   const requestedClaudeConfigSourceId = opts.claudeConfigSourceId?.trim() || null
   const isClaudeConfigScoped = requestedClaudeConfigSourceId !== null
+  const requestedAntigravityAccountId = opts.antigravityAccountId?.trim() || null
+  const isAntigravityAccountScoped = requestedAntigravityAccountId !== null && !isClaudeConfigScoped
 
   // Captured synchronously right after whichever branch's primary parse resolves —
   // the ONLY safe read point for the module-level hydration global. Re-reading the
@@ -1685,6 +1800,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // against concurrent requests (web-dashboard SWR, parallel MCP calls).
   let hydration: ReturnType<typeof sessionHydrationSnapshot> | undefined
   let effectivelyScoped = false
+  let effectivelyAntigravityScoped = false
   if (isClaudeConfigScoped) {
     // A config source scopes Claude usage only, so scan just Claude (main.ts
     // rejects a contradictory non-Claude --provider). This also avoids parsing
@@ -1704,6 +1820,26 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     // an --provider all query returns real all-provider totals instead of the
     // Claude-only scan. claudeConfigs (selectedId null) is kept so the selector
     // still renders.
+  } else if (isAntigravityAccountScoped) {
+    // An Antigravity account scopes Antigravity usage only, so scan just
+    // Antigravity (main.ts rejects a contradictory non-Antigravity --provider).
+    antigravityCtx = await loadAntigravityAccountContext()
+    const validAntigravityId = antigravityCtx
+      && (requestedAntigravityAccountId === ANTIGRAVITY_LEGACY_ACCOUNT_ID
+        || antigravityCtx.roster.knownIds.has(requestedAntigravityAccountId))
+      ? requestedAntigravityAccountId
+      : null
+    if (antigravityCtx && validAntigravityId) {
+      const rawProjects = fp(await parseAllSessions(periodInfo.range, 'antigravity'))
+      hydration = sessionHydrationSnapshot()
+      const fullProjects = daysSelection ? filterProjectsByDays(rawProjects, daysSelection.days) : rawProjects
+      antigravityAccounts = buildAntigravityAccountSelector(antigravityCtx, fullProjects, validAntigravityId)
+      effectivelyScoped = true
+      effectivelyAntigravityScoped = true
+      scanProjects = filterProjectsByAntigravityAccount(fullProjects, antigravityCtx.attributeCall, validAntigravityId)
+      scanRange = periodInfo.range
+      currentData = buildPeriodData(periodInfo.label, scanProjects)
+    }
   }
   if (!effectivelyScoped) {
     // Every non-config-scoped headline is built by the shared durable-totals
@@ -1727,6 +1863,10 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     durablePeriodTotals = durable.periodTotals
   }
   claudeConfigs = claudeConfigs ?? await claudeConfigSelector(scanProjects, null)
+  if (!antigravityAccounts && (pf === 'all' || pf === 'antigravity')) {
+    if (antigravityCtx === undefined) antigravityCtx = await loadAntigravityAccountContext()
+    if (antigravityCtx) antigravityAccounts = buildAntigravityAccountSelector(antigravityCtx, scanProjects, null)
+  }
 
   // Codex credits for the period. Reuses the models aggregation (billable output
   // already includes reasoning for codex, keeps non-cached input + cached-read
@@ -1745,7 +1885,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   const allProviders = await getAllProviders()
   const displayNameByName = new Map(allProviders.map(p => [p.name, p.displayName]))
   const providers: ProviderCost[] = []
-  if (isClaudeConfigScoped) {
+  if (isClaudeConfigScoped && !effectivelyAntigravityScoped) {
     const providerTotals: Record<string, ProviderSliceTotal> = {}
     for (const d of aggregateProjectsIntoDays(scanProjects)) {
       for (const [name, p] of Object.entries(d.providers)) addProviderSlice(providerTotals, name, p)
@@ -1755,6 +1895,17 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     }
     if (providers.length === 0 && claudeConfigs?.selectedId) {
       providers.push({ name: 'claude', displayName: displayNameByName.get('claude') ?? 'Claude', cost: 0, calls: 0, hasUsage: false })
+    }
+  } else if (effectivelyAntigravityScoped) {
+    const providerTotals: Record<string, ProviderSliceTotal> = {}
+    for (const d of aggregateProjectsIntoDays(scanProjects)) {
+      for (const [name, p] of Object.entries(d.providers)) addProviderSlice(providerTotals, name, p)
+    }
+    for (const [name, total] of Object.entries(providerTotals)) {
+      providers.push({ name, displayName: displayNameByName.get(name) ?? name, ...total })
+    }
+    if (providers.length === 0 && antigravityAccounts?.selectedId) {
+      providers.push({ name: 'antigravity', displayName: displayNameByName.get('antigravity') ?? 'Antigravity', cost: 0, calls: 0, hasUsage: false })
     }
   } else if (isAllProviders) {
     // Reuse the day set the headline was built from instead of rebuilding one
@@ -1814,11 +1965,11 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     })
   }
 
-  if (isAllProviders || (isClaudeConfigScoped && effectivelyScoped)) {
+  if (isAllProviders || effectivelyScoped) {
     applyProviderSessionCounts(
       providers,
       scanProjects,
-      !(isClaudeConfigScoped && effectivelyScoped)
+      !effectivelyScoped
         && (sessionCountCacheDays ?? []).some(dayLacksSessionIdentities),
     )
   }
@@ -1856,6 +2007,17 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     const historyProjects = filterProjectsByClaudeConfigSource(
       fp(await parseAllSessions(historyRange, 'claude')),
       claudeConfigs.selectedId,
+    )
+    dailyHistory = dailyEntriesToHistory(aggregateProjectsIntoDays(historyProjects))
+  } else if (effectivelyAntigravityScoped && antigravityAccounts?.selectedId && antigravityCtx) {
+    const historyRange: DateRange = {
+      start: new Date(now.getFullYear(), now.getMonth(), now.getDate() - BACKFILL_DAYS),
+      end: now,
+    }
+    const historyProjects = filterProjectsByAntigravityAccount(
+      fp(await parseAllSessions(historyRange, 'antigravity')),
+      antigravityCtx.attributeCall,
+      antigravityAccounts.selectedId,
     )
     dailyHistory = dailyEntriesToHistory(aggregateProjectsIntoDays(historyProjects))
   } else if (isAllProviders) {
@@ -2077,7 +2239,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     }
   })()
 
-  const optimize = opts.optimize === false ? null : await scanAndDetect(scanProjects, scanRange, opts.provider)
+  const optimize = opts.optimize === false ? null : await scanAndDetect(scanProjects, scanRange, effectivelyAntigravityScoped ? 'antigravity' : opts.provider)
   const granularRange = opts.daysSelection?.range ?? scanRange
   const granularHistory = opts.timeline === false ? undefined : buildGranularHistory(scanProjects, granularRange)
   // `stale` keeps its original meaning: a read-only serve that could not see
@@ -2086,7 +2248,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // instead, so the two are never conflated.
   const partialFirstPaint = hydration?.deferredForFirstPaint === true
   const stale = hydration?.complete === false && !partialFirstPaint ? true : undefined
-  const payload = buildMenubarPayload(currentData, providers, optimize, dailyHistory, retryTax, routingWaste, breakdowns, claudeConfigs, granularHistory, stale, hydrationStateFor(hydration))
+  const payload = buildMenubarPayload(currentData, providers, optimize, dailyHistory, retryTax, routingWaste, breakdowns, claudeConfigs, granularHistory, stale, hydrationStateFor(hydration), antigravityAccounts)
   // Deliberately NOT derived from this payload's own history: that is narrowed
   // by the period, which made the same pill read a different number on every
   // tab. Emitted only from the all-provider path, whose cache and today set are
@@ -2094,7 +2256,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // unrelated providers just to count days, so it omits the field and consumers
   // keep the last one they were given.
   if (durablePeriodTotals) payload.periodTotals = durablePeriodTotals
-  if (isAllProviders) {
+  if (isAllProviders && !effectivelyScoped) {
     payload.streak = activityStreak(
       [...getDaysInRange(cache, historyStartStr, yesterdayStr), ...(await getTodayAllDays()).filter(d => d.date === todayStr)],
       now,

@@ -62,6 +62,7 @@ struct DataClient {
                       includeOptimize: Bool,
                       scope: MenubarScope = .local,
                       claudeConfigSourceId: String? = nil,
+                      antigravityAccountId: String? = nil,
                       bypassResident: Bool = false,
                       qualityOfService: QualityOfService = .userInitiated) async throws -> MenubarPayload {
 #if DEBUG
@@ -69,6 +70,45 @@ struct DataClient {
             return try await hook(provider, bypassResident)
         }
 #endif
+        let payload = try await fetchPayload(
+            period: period,
+            day: day,
+            days: days,
+            provider: provider,
+            includeOptimize: includeOptimize,
+            scope: scope,
+            claudeConfigSourceId: claudeConfigSourceId,
+            antigravityAccountId: antigravityAccountId
+        ) { subcommand in
+            try await runCLI(
+                subcommand: subcommand,
+                bypassResident: bypassResident,
+                qualityOfService: qualityOfService
+            )
+        }
+        await warmth.markWarm()
+        return payload
+    }
+
+    static func isUnsupportedAntigravityAccountOption(_ result: ProcessResult) -> Bool {
+        guard result.exitCode != 0 else { return false }
+        let lower = result.stderr.lowercased()
+        return lower.contains("--antigravity-account") || lower.contains("unknown option")
+    }
+
+    /// Testable seam for `fetch(...)` including older-CLI fallback when
+    /// `--antigravity-account` is rejected by an older `codeburn` binary.
+    static func fetchPayload(
+        period: Period,
+        day: String? = nil,
+        days: Set<String> = [],
+        provider: ProviderFilter,
+        includeOptimize: Bool,
+        scope: MenubarScope = .local,
+        claudeConfigSourceId: String? = nil,
+        antigravityAccountId: String? = nil,
+        run: ([String]) async throws -> ProcessResult
+    ) async throws -> MenubarPayload {
         let subcommand = statusSubcommand(
             period: period,
             day: day,
@@ -76,20 +116,30 @@ struct DataClient {
             provider: provider,
             includeOptimize: includeOptimize,
             scope: scope,
-            claudeConfigSourceId: claudeConfigSourceId
+            claudeConfigSourceId: claudeConfigSourceId,
+            antigravityAccountId: antigravityAccountId
         )
-        let result = try await runCLI(
-            subcommand: subcommand,
-            bypassResident: bypassResident,
-            qualityOfService: qualityOfService
-        )
+        var result = try await run(subcommand)
+        if result.exitCode != 0,
+           subcommand.contains("--antigravity-account"),
+           isUnsupportedAntigravityAccountOption(result) {
+            let fallback = statusSubcommand(
+                period: period,
+                day: day,
+                days: days,
+                provider: provider,
+                includeOptimize: includeOptimize,
+                scope: scope,
+                claudeConfigSourceId: claudeConfigSourceId,
+                antigravityAccountId: nil
+            )
+            result = try await run(fallback)
+        }
         guard result.exitCode == 0 else {
             throw DataClientError.nonZeroExit(code: result.exitCode, stderr: result.stderr)
         }
         do {
-            let payload = try JSONDecoder().decode(MenubarPayload.self, from: result.stdout)
-            await warmth.markWarm()
-            return payload
+            return try JSONDecoder().decode(MenubarPayload.self, from: result.stdout)
         } catch {
             let snippet = String(decoding: result.stdout.prefix(2048), as: UTF8.self)
             throw DataClientError.decode(CLIDecodeFailure(
@@ -110,10 +160,54 @@ struct DataClient {
 
     static let antigravityLimitsSubcommand = ["limits", "--format", "json", "--provider", "antigravity"]
 
+    static func antigravityLimitsSubcommand(accountId: String?) -> [String] {
+        guard let accountId, !accountId.isEmpty else {
+            return antigravityLimitsSubcommand
+        }
+        return antigravityLimitsSubcommand + ["--account", accountId]
+    }
+
     /// Antigravity 5-hour sessions and weeks per quota group. Read-only and
     /// network-free: it reads the reading log this app writes.
-    static func fetchAntigravityLimits(qualityOfService: QualityOfService = .utility) async throws -> AntigravityLimitsReport {
-        let result = try await runCLI(subcommand: antigravityLimitsSubcommand, qualityOfService: qualityOfService)
+    static func fetchAntigravityLimits(
+        accountId: String? = nil,
+        qualityOfService: QualityOfService = .utility
+    ) async throws -> AntigravityLimitsReport {
+        try await fetchAntigravityLimits(accountId: accountId) { subcommand in
+            try await runCLI(subcommand: subcommand, qualityOfService: qualityOfService)
+        }
+    }
+
+    /// Testable seam for `fetchAntigravityLimits(accountId:qualityOfService:)`.
+    static func fetchAntigravityLimits(
+        accountId: String?,
+        run: ([String]) async throws -> ProcessResult
+    ) async throws -> AntigravityLimitsReport {
+        if let accountId, !accountId.isEmpty {
+            // A CLI older than `--account` rejects it; fall back to the plain fetch.
+            do {
+                return try await decodeAntigravityLimits(
+                    subcommand: antigravityLimitsSubcommand(accountId: accountId),
+                    run: run
+                )
+            } catch DataClientError.nonZeroExit {
+                return try await decodeAntigravityLimits(
+                    subcommand: antigravityLimitsSubcommand,
+                    run: run
+                )
+            }
+        }
+        return try await decodeAntigravityLimits(
+            subcommand: antigravityLimitsSubcommand,
+            run: run
+        )
+    }
+
+    private static func decodeAntigravityLimits(
+        subcommand: [String],
+        run: ([String]) async throws -> ProcessResult
+    ) async throws -> AntigravityLimitsReport {
+        let result = try await run(subcommand)
         guard result.exitCode == 0 else {
             throw DataClientError.nonZeroExit(code: result.exitCode, stderr: result.stderr)
         }
@@ -187,7 +281,8 @@ struct DataClient {
                                  provider: ProviderFilter,
                                  includeOptimize: Bool,
                                  scope: MenubarScope = .local,
-                                 claudeConfigSourceId: String? = nil) -> [String] {
+                                 claudeConfigSourceId: String? = nil,
+                                 antigravityAccountId: String? = nil) -> [String] {
         let effectiveScope: MenubarScope = days.count > 1 ? .local : scope
         let effectiveProvider: ProviderFilter = effectiveScope == .combined ? .all : provider
         var subcommand = [
@@ -200,6 +295,9 @@ struct DataClient {
         }
         if effectiveScope == .local, let claudeConfigSourceId, !claudeConfigSourceId.isEmpty {
             subcommand.append(contentsOf: ["--claude-config-source", claudeConfigSourceId])
+        }
+        if effectiveScope == .local, let antigravityAccountId, !antigravityAccountId.isEmpty {
+            subcommand.append(contentsOf: ["--antigravity-account", antigravityAccountId])
         }
         if days.count > 1 {
             subcommand.append(contentsOf: ["--days", days.sorted().joined(separator: ",")])

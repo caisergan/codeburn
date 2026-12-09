@@ -45,6 +45,8 @@ final class AntigravityQuotaTests: XCTestCase {
         lsof: String = "",
         lsofByPid: [String: String] = [:],
         psError: Error? = nil,
+        keychainEmail: String? = nil,
+        storedGrantState: AntigravitySubscriptionService.StoredGrantState = .unchecked,
         recorder: CallRecorder,
         log: LogRecorder = LogRecorder(),
         respond: @escaping @Sendable (Int, Bool, String) -> (status: Int, text: String)?
@@ -65,7 +67,9 @@ final class AntigravityQuotaTests: XCTestCase {
                 return respond(port, tls, path)
             },
             now: { Self.now },
-            log: { log.record($0) }
+            log: { log.record($0) },
+            keychainEmail: { keychainEmail },
+            storedGrantState: { storedGrantState }
         )
     }
 
@@ -605,5 +609,290 @@ final class AntigravityQuotaTests: XCTestCase {
         XCTAssertTrue(recorder.calls.contains { $0.port == 60555 })
         XCTAssertTrue(recorder.calls.contains { $0.port == 60556 })
         XCTAssertTrue(recorder.calls.contains { $0.port == 60557 })
+    }
+
+    // MARK: - Account identity extraction
+
+    func testEmailFromStatusReadsTopLevelAndResponseWrappedUserStatus() {
+        XCTAssertEqual(
+            AntigravitySubscriptionService.emailFromStatus(["userStatus": ["email": "  Alice@Example.com \n"]]),
+            "Alice@Example.com"
+        )
+        XCTAssertEqual(
+            AntigravitySubscriptionService.emailFromStatus(["response": ["userStatus": ["email": "bob@gmail.com"]]]),
+            "bob@gmail.com"
+        )
+        XCTAssertNil(AntigravitySubscriptionService.emailFromStatus(["userStatus": ["email": "not-an-email"]]))
+        XCTAssertNil(AntigravitySubscriptionService.emailFromStatus(["userStatus": ["email": "   "]]))
+        XCTAssertNil(AntigravitySubscriptionService.emailFromStatus(["userStatus": [:]]))
+        XCTAssertNil(AntigravitySubscriptionService.emailFromStatus(nil))
+    }
+
+    func testRefreshPopulatesAccountEmailAndIdFromGetUserStatusWhenKeychainMatchesOrIsNil() async throws {
+        let recorder = CallRecorder()
+        let deps = Self.makeDeps(
+            ps: Self.appLine,
+            lsof: "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+            keychainEmail: "alice@example.com",
+            recorder: recorder
+        ) { _, tls, path in
+            guard tls else { return nil }
+            if path.contains("RetrieveUserQuotaSummary") {
+                return (200, #"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.8}]}]}}"#)
+            }
+            return (200, #"{"userStatus":{"email":"  Alice@Example.com ","userTier":{"name":"Google AI Ultra"}}}"#)
+        }
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+        XCTAssertEqual(usage.accountEmail, "Alice@Example.com")
+        XCTAssertEqual(usage.accountId, "acc_24df17f4f3d9904d")
+        XCTAssertEqual(usage.plan, "Google AI Ultra")
+    }
+
+    func testRefreshSkipsStaleLingeringLocalServerFromPreviousAccountAndPicksMatchingLocalServer() async throws {
+        let recorder = CallRecorder()
+        let secondCliLine = "1238 /opt/homebrew/bin/agy serve"
+        let deps = Self.makeDeps(
+            ps: [Self.appLine, secondCliLine].joined(separator: "\n"),
+            lsofByPid: [
+                "1234": "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+                "1238": "agy 1238 user 5u IPv4 0x2 0t0 TCP 127.0.0.1:60556 (LISTEN)\n",
+            ],
+            keychainEmail: "bob@example.com",
+            recorder: recorder
+        ) { port, tls, path in
+            guard tls else { return nil }
+            if port == 60123 {
+                if path.contains("RetrieveUserQuotaSummary") {
+                    return (200, #"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.25}]}]}}"#)
+                }
+                return (200, #"{"userStatus":{"email":"alice@example.com","userTier":{"name":"Google AI Ultra"}}}"#)
+            }
+            if port == 60556 {
+                if path.contains("RetrieveUserQuotaSummary") {
+                    return (200, #"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.95}]}]}}"#)
+                }
+                return (200, #"{"userStatus":{"email":"Bob@Example.com","userTier":{"name":"Google AI Pro"}}}"#)
+            }
+            return nil
+        }
+
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+        XCTAssertEqual(usage.source, .local)
+        XCTAssertEqual(usage.accountEmail, "Bob@Example.com")
+        XCTAssertEqual(usage.accountId, AntigravityAccountIdentity.accountId(forEmail: "bob@example.com"))
+        XCTAssertEqual(usage.plan, "Google AI Pro")
+        XCTAssertEqual(usage.primary?.usedPercent ?? -1, 5, accuracy: 0.001)
+        XCTAssertTrue(recorder.calls.contains { $0.port == 60123 })
+        XCTAssertTrue(recorder.calls.contains { $0.port == 60556 })
+    }
+
+    func testRefreshSkipsStaleLingeringLocalServerAndFallsThroughToRemoteKeychainAccount() async throws {
+        let recorder = CallRecorder()
+        let bobId = AntigravityAccountIdentity.accountId(forEmail: "bob@example.com")
+        let remoteUsage = AntigravityUsage(
+            details: [AntigravityUsage.Window(label: "Gemini Models · 5h", usedPercent: 0, resetsAt: nil)],
+            plan: "Google AI Pro",
+            fetchedAt: Self.now,
+            groups: [],
+            source: .remote,
+            accountEmail: "bob@example.com",
+            accountId: bobId
+        )
+        var deps = Self.makeDeps(
+            ps: Self.appLine,
+            lsof: "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+            keychainEmail: "bob@example.com",
+            recorder: recorder
+        ) { _, tls, path in
+            guard tls else { return nil }
+            if path.contains("RetrieveUserQuotaSummary") {
+                return (200, #"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.2}]}]}}"#)
+            }
+            return (200, #"{"userStatus":{"email":"alice@example.com","userTier":{"name":"Google AI Ultra"}}}"#)
+        }
+        deps.remote = { remoteUsage }
+
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+        XCTAssertEqual(usage.source, .remote)
+        XCTAssertEqual(usage.accountEmail, "bob@example.com")
+        XCTAssertEqual(usage.accountId, bobId)
+        XCTAssertEqual(usage.plan, "Google AI Pro")
+    }
+
+    func testRefreshSkipsUnverifiedLocalServerOmittingEmailAndFallsThroughToRemote() async throws {
+        let recorder = CallRecorder()
+        let bobId = AntigravityAccountIdentity.accountId(forEmail: "bob@example.com")
+        let remoteBob = AntigravityUsage(
+            details: [AntigravityUsage.Window(label: "Gemini Models · 5h", usedPercent: 5, resetsAt: nil)],
+            plan: "Google AI Pro",
+            fetchedAt: Self.now,
+            groups: [],
+            source: .remote,
+            accountEmail: "bob@example.com",
+            accountId: bobId
+        )
+        var deps = Self.makeDeps(
+            ps: Self.cliLine,
+            lsof: "agy 1237 user 5u IPv4 0x1 0t0 TCP 127.0.0.1:60555 (LISTEN)\n",
+            storedGrantState: .present(email: "bob@example.com"),
+            recorder: recorder
+        ) { _, tls, path in
+            guard tls else { return nil }
+            if path.contains("RetrieveUserQuotaSummary") {
+                return (200, #"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.2}]}]}}"#)
+            }
+            // Local server omits email — must NOT be stamped with Bob's email!
+            return (200, #"{"userStatus":{"userTier":{"name":"Google AI Ultra"}}}"#)
+        }
+        deps.remote = { remoteBob }
+
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+        XCTAssertEqual(usage.source, .remote)
+        XCTAssertEqual(usage.accountEmail, "bob@example.com")
+        XCTAssertEqual(usage.accountId, bobId)
+        XCTAssertEqual(usage.plan, "Google AI Pro")
+        XCTAssertEqual(usage.primary?.usedPercent ?? -1, 5, accuracy: 0.001)
+    }
+
+    func testRefreshThrowsDisconnectedAndNeverProbesLocalServerWhenStoredGrantIsAbsent() async {
+        let recorder = CallRecorder()
+        let deps = Self.makeDeps(
+            ps: Self.appLine,
+            lsof: "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+            storedGrantState: .absent,
+            recorder: recorder
+        ) { _, _, _ in
+            XCTFail("lingering local servers must not be probed when stored grant is absent")
+            return (200, #"{"userStatus":{"email":"alice@example.com"}}"#)
+        }
+        do {
+            _ = try await AntigravitySubscriptionService.refresh(deps: deps)
+            XCTFail("expected disconnected")
+        } catch let error as AntigravitySubscriptionService.FetchError {
+            guard case .disconnected = error else {
+                return XCTFail("expected disconnected, got \(error)")
+            }
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        XCTAssertTrue(recorder.calls.isEmpty)
+    }
+
+    func testDetectActiveAccountEmailReturnsNilWhenStoredGrantIsAbsent() async {
+        let recorder = CallRecorder()
+        let deps = Self.makeDeps(
+            ps: Self.appLine,
+            lsof: "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+            storedGrantState: .absent,
+            recorder: recorder
+        ) { _, _, _ in
+            XCTFail("lingering local servers must not mask sign-out")
+            return (200, #"{"userStatus":{"email":"alice@example.com"}}"#)
+        }
+        let detected = await AntigravitySubscriptionService.detectActiveAccountEmail(deps: deps)
+        XCTAssertNil(detected)
+        XCTAssertTrue(recorder.calls.isEmpty)
+    }
+
+    func testResolveLiveStoredGrantStateCoversKeychainUnifiedStandaloneEnvAndAbsent() async throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codeburn-grant-state-\(UUID().uuidString)", isDirectory: true)
+        let geminiDir = home.appendingPathComponent(".gemini", isDirectory: true)
+        try FileManager.default.createDirectory(at: geminiDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let aliceGrant = #"{"token":{"access_token":"ya29.test"},"id_token_email":"alice@example.com"}"#
+        let bobGrant = #"{"token":{"access_token":"ya29.bob"},"id_token_email":"bob@example.com"}"#
+
+        // 1. Primary keychain present -> .present(email:)
+        let primaryState = await AntigravitySubscriptionService.resolveLiveStoredGrantState(
+            homeDirectory: home.path,
+            environment: [:],
+            readKeychain: { account in
+                account == AntigravityRemoteQuota.keychainAccount ? .found(aliceGrant) : .notFound
+            }
+        )
+        XCTAssertEqual(primaryState, .present(email: "alice@example.com"))
+
+        // 2. Absent everywhere -> .absent
+        let absentState = await AntigravitySubscriptionService.resolveLiveStoredGrantState(
+            homeDirectory: home.path,
+            environment: [:],
+            readKeychain: { _ in .notFound }
+        )
+        XCTAssertEqual(absentState, .absent)
+
+        // 3. Keychain unavailable with no fallback -> .unchecked
+        let unavailableState = await AntigravitySubscriptionService.resolveLiveStoredGrantState(
+            homeDirectory: home.path,
+            environment: [:],
+            readKeychain: { _ in .unavailable }
+        )
+        XCTAssertEqual(unavailableState, .unchecked)
+
+        // 4. Unified session marker + unified keychain item -> .present(email:)
+        let unifiedMarker = geminiDir.appendingPathComponent("antigravity-unified-session")
+        try Data("1".utf8).write(to: unifiedMarker)
+        let unifiedState = await AntigravitySubscriptionService.resolveLiveStoredGrantState(
+            homeDirectory: home.path,
+            environment: [:],
+            readKeychain: { account in
+                account == AntigravityRemoteQuota.unifiedKeychainAccount ? .found(bobGrant) : .notFound
+            }
+        )
+        XCTAssertEqual(unifiedState, .present(email: "bob@example.com"))
+        try? FileManager.default.removeItem(at: unifiedMarker)
+
+        // 5. JETSKI_OAUTH_TOKEN env -> .present
+        let envState = await AntigravitySubscriptionService.resolveLiveStoredGrantState(
+            homeDirectory: home.path,
+            environment: ["JETSKI_OAUTH_TOKEN": "raw-token"],
+            readKeychain: { _ in .notFound }
+        )
+        XCTAssertEqual(envState, .present(email: nil))
+
+        // 6. Standalone token file -> .present
+        let standaloneFile = geminiDir.appendingPathComponent("jetski-standalone-oauth-token")
+        try Data(aliceGrant.utf8).write(to: standaloneFile)
+        let fileState = await AntigravitySubscriptionService.resolveLiveStoredGrantState(
+            homeDirectory: home.path,
+            environment: [:],
+            readKeychain: { _ in .notFound }
+        )
+        XCTAssertEqual(fileState, .present(email: "alice@example.com"))
+    }
+
+    func testDetectActiveAccountEmailPrefersKeychainWithoutProbingServers() async {
+        let recorder = CallRecorder()
+        let deps = Self.makeDeps(
+            ps: Self.appLine,
+            lsof: "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+            keychainEmail: "  Alice@Example.com ",
+            recorder: recorder
+        ) { _, _, _ in
+            XCTFail("should not probe loopback servers when keychain returns an email")
+            return nil
+        }
+        let detected = await AntigravitySubscriptionService.detectActiveAccountEmail(deps: deps)
+        XCTAssertEqual(detected?.email, "Alice@Example.com")
+        XCTAssertEqual(detected?.source, "keychain")
+        XCTAssertTrue(recorder.calls.isEmpty)
+    }
+
+    func testDetectActiveAccountEmailFallsBackToLocalGetUserStatusOnly() async {
+        let recorder = CallRecorder()
+        let deps = Self.makeDeps(
+            ps: Self.appLine,
+            lsof: "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+            keychainEmail: nil,
+            recorder: recorder
+        ) { _, tls, path in
+            guard tls, path.contains("GetUserStatus") else { return nil }
+            return (200, #"{"response":{"userStatus":{"email":"alice@example.com"}}}"#)
+        }
+        let detected = await AntigravitySubscriptionService.detectActiveAccountEmail(deps: deps)
+        XCTAssertEqual(detected?.email, "alice@example.com")
+        XCTAssertEqual(detected?.source, "local")
+        XCTAssertEqual(recorder.calls.map(\.path), [Self.statusPath])
     }
 }

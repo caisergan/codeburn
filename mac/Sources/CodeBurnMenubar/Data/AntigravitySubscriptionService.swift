@@ -25,6 +25,10 @@ struct AntigravityUsage: Sendable, Equatable {
     /// buckets; the window warmer reads these. Empty for legacy payloads.
     var groups: [Group] = []
     var source: Source = .local
+    /// Signed-in Google email reported by local GetUserStatus or the Keychain grant.
+    var accountEmail: String? = nil
+    /// Canonical `acc_<16-hex>` account identifier derived from `accountEmail`.
+    var accountId: String? = nil
 
     enum Source: Sendable, Equatable {
         /// The running app's or CLI's language server on 127.0.0.1.
@@ -119,6 +123,72 @@ enum AntigravitySubscriptionService {
         }
     }
 
+    enum StoredGrantState: Sendable, Equatable {
+        /// Could not verify stored grant presence (e.g. unit-test default or Keychain read error).
+        case unchecked
+        /// Confirmed no Antigravity sign-in exists in Keychain, standalone token files, or env.
+        case absent
+        /// A stored grant exists; `email` is the grant's email when known.
+        case present(email: String?)
+    }
+
+    /// Checks Keychain (`gemini`/`antigravity`, and `gemini`/`antigravity-unified`
+    /// when `~/.gemini/antigravity-unified-session` exists), `JETSKI_OAUTH_TOKEN`,
+    /// and `~/.gemini/jetski-standalone-oauth-token*` so sign-out cannot be masked
+    /// by a lingering local language server.
+    static func resolveLiveStoredGrantState(
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        readKeychain: @Sendable (_ account: String) async -> AntigravityRemoteQuota.KeychainReadOutcome = { account in
+            await AntigravityRemoteQuota.readKeychainOutcome(account: account)
+        }
+    ) async -> StoredGrantState {
+        var keychainUnavailable = false
+
+        switch await readKeychain(AntigravityRemoteQuota.keychainAccount) {
+        case let .found(raw):
+            return .present(email: AntigravityRemoteQuota.parseGrant(raw)?.email)
+        case .notFound:
+            break
+        case .unavailable:
+            keychainUnavailable = true
+        }
+
+        let geminiDir = (homeDirectory as NSString).appendingPathComponent(".gemini")
+        let unifiedMarker = (geminiDir as NSString).appendingPathComponent("antigravity-unified-session")
+        if FileManager.default.fileExists(atPath: unifiedMarker) {
+            switch await readKeychain(AntigravityRemoteQuota.unifiedKeychainAccount) {
+            case let .found(raw):
+                return .present(email: AntigravityRemoteQuota.parseGrant(raw)?.email)
+            case .notFound:
+                break
+            case .unavailable:
+                keychainUnavailable = true
+            }
+        }
+
+        if let envToken = environment["JETSKI_OAUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envToken.isEmpty {
+            return .present(email: AntigravityRemoteQuota.parseGrant(envToken)?.email)
+        }
+
+        let standaloneFiles = [
+            "jetski-standalone-oauth-token",
+            "jetski-standalone-oauth-token-unified",
+        ]
+        for filename in standaloneFiles {
+            let path = (geminiDir as NSString).appendingPathComponent(filename)
+            guard FileManager.default.fileExists(atPath: path),
+                  let data = try? SafeFile.read(from: path, maxBytes: 1024 * 1024),
+                  let text = String(data: data, encoding: .utf8)?
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { continue }
+            return .present(email: AntigravityRemoteQuota.parseGrant(text)?.email)
+        }
+
+        return keychainUnavailable ? .unchecked : .absent
+    }
+
     // MARK: - Injectable seams (tests drive fixtures through these)
 
     struct Deps: Sendable {
@@ -133,6 +203,11 @@ enum AntigravitySubscriptionService {
         var log: @Sendable (String) -> Void
         /// Read when no local server answers. Tests default to "no sign-in".
         var remote: @Sendable () async throws -> AntigravityUsage = { throw AntigravityRemoteQuota.FetchError.noGrant }
+        /// Lightweight local Keychain email lookup (zero network calls). Tests default to nil.
+        var keychainEmail: @Sendable () async -> String? = { nil }
+        /// Authoritative stored-grant check (Keychain + standalone token files + env).
+        /// Defaults to `.unchecked` so tests that only stub `keychainEmail` stay compatible.
+        var storedGrantState: @Sendable () async -> StoredGrantState = { .unchecked }
 
         static let live = Deps(
             exec: { executable, arguments in
@@ -167,7 +242,9 @@ enum AntigravitySubscriptionService {
             },
             now: { Date() },
             log: { NSLog("%@", $0) },
-            remote: { try await AntigravityRemoteQuota.fetch() }
+            remote: { try await AntigravityRemoteQuota.fetch() },
+            keychainEmail: { await AntigravityRemoteQuota.readActiveAccountEmail() },
+            storedGrantState: { await AntigravitySubscriptionService.resolveLiveStoredGrantState() }
         )
     }
 
@@ -400,6 +477,17 @@ enum AntigravitySubscriptionService {
         return firstNonBlankString(candidates)
     }
 
+    /// Extracts the signed-in account email from `GetUserStatus`, checking both
+    /// top-level `userStatus.email` and `response.userStatus.email`. Trims
+    /// whitespace while preserving original casing for display; requires `"@"`.
+    static func emailFromStatus(_ body: Any?) -> String? {
+        guard let data = body as? [String: Any] else { return nil }
+        let response = data["response"] as? [String: Any]
+        let userStatus = (data["userStatus"] as? [String: Any])
+            ?? (response?["userStatus"] as? [String: Any])
+        return AntigravityAccountIdentity.cleanEmail(userStatus?["email"])
+    }
+
     private static func firstNonBlankString(_ values: [Any?]) -> String? {
         for value in values {
             guard let raw = value as? String else { continue }
@@ -463,7 +551,7 @@ enum AntigravitySubscriptionService {
         deps: Deps,
         port: Int,
         csrf: String?
-    ) async -> (windows: [AntigravityUsage.Window], plan: String?, groups: [AntigravityUsage.Group])? {
+    ) async -> (windows: [AntigravityUsage.Window], plan: String?, email: String?, groups: [AntigravityUsage.Group])? {
         let body = "{}"
         for tls in [true, false] {
             var summaryWindows: [AntigravityUsage.Window] = []
@@ -479,7 +567,53 @@ enum AntigravitySubscriptionService {
                 parsed = parseJson(status.text)
             }
             let windows = summaryWindows.isEmpty ? decodeStatus(parsed) : summaryWindows
-            if !windows.isEmpty { return (windows, planFromStatus(parsed), groups) }
+            if !windows.isEmpty { return (windows, planFromStatus(parsed), emailFromStatus(parsed), groups) }
+        }
+        return nil
+    }
+
+    private static func resolveGrantState(deps: Deps) async -> StoredGrantState {
+        let state = await deps.storedGrantState()
+        if state != .unchecked {
+            return state
+        }
+        if let email = await deps.keychainEmail().flatMap(AntigravityAccountIdentity.cleanEmail) {
+            return .present(email: email)
+        }
+        return .unchecked
+    }
+
+    /// Lightweight, network-free lookup of the active Antigravity account email
+    /// (for FSEvents activity attribution without calling Google's remote quota API).
+    /// Tries the local Keychain grant first (fast, prompt-free, works whether
+    /// Antigravity is running or closed), returning nil immediately when no
+    /// stored grant exists so lingering local servers never mask sign-out.
+    static func detectActiveAccountEmail(deps: Deps = .live) async -> (email: String, source: String)? {
+        let grantState = await resolveGrantState(deps: deps)
+        switch grantState {
+        case .absent:
+            return nil
+        case let .present(rawEmail):
+            if let email = AntigravityAccountIdentity.cleanEmail(rawEmail) {
+                return (email: email, source: "keychain")
+            }
+        case .unchecked:
+            break
+        }
+        guard let candidates = try? await discoverCandidates(deps: deps) else { return nil }
+        for candidate in candidates {
+            var ports = await listeningPorts(deps: deps, pid: candidate.pid)
+            if let extPort = candidate.extPort, !ports.contains(extPort) {
+                ports.append(extPort)
+            }
+            for port in ports {
+                for tls in [true, false] {
+                    guard let status = await deps.request(port, tls, statusPath, "{}", candidate.csrf),
+                          status.status == 200,
+                          let email = emailFromStatus(parseJson(status.text)) else { continue }
+                    return (email: email, source: "local")
+                }
+            }
         }
         return nil
     }
@@ -555,6 +689,23 @@ enum AntigravitySubscriptionService {
 
     static func refresh(deps: Deps = .live) async throws -> AntigravityUsage {
         do {
+            // Check stored grants up front (fast, prompt-free, network-free):
+            // - `.absent` means genuinely signed out: never trust lingering
+            //   loopback language servers from a prior session.
+            // - `.present(email: expected)` requires any local server to report
+            //   a verified matching email; unverified (email-less) or mismatched
+            //   local servers are skipped so a new account's email is never
+            //   stamped onto an older server's quota.
+            let grantState = await resolveGrantState(deps: deps)
+            if case .absent = grantState {
+                return try await remoteOrDisconnected(deps: deps)
+            }
+            let expectedEmail: String? = {
+                if case let .present(raw) = grantState {
+                    return AntigravityAccountIdentity.cleanEmail(raw)
+                }
+                return nil
+            }()
             let candidates = try await discoverCandidates(deps: deps)
             if candidates.isEmpty { return try await remoteOrDisconnected(deps: deps) }
             let now = deps.now()
@@ -566,8 +717,24 @@ enum AntigravitySubscriptionService {
                 }
                 for port in ports {
                     guard let found = await probePort(deps: deps, port: port, csrf: candidate.csrf) else { continue }
+                    if let expectedEmail {
+                        guard let localEmail = found.email,
+                              localEmail.caseInsensitiveCompare(expectedEmail) == .orderedSame else {
+                            continue
+                        }
+                    }
                     let windows = found.windows.sorted { $0.usedPercent > $1.usedPercent }
-                    let usage = AntigravityUsage(details: windows, plan: found.plan, fetchedAt: now, groups: found.groups)
+                    let accountEmail = found.email
+                    let accountId = accountEmail.map(AntigravityAccountIdentity.accountId(forEmail:))
+                    let usage = AntigravityUsage(
+                        details: windows,
+                        plan: found.plan,
+                        fetchedAt: now,
+                        groups: found.groups,
+                        source: .local,
+                        accountEmail: accountEmail,
+                        accountId: accountId
+                    )
                     if !isStaleSnapshot(windows: windows, groups: found.groups, now: now) {
                         return usage
                     }

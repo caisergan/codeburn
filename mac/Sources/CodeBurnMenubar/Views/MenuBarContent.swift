@@ -113,7 +113,7 @@ struct MenuBarContent: View {
         // Plan-capable providers keep their sections visible so the Plan tab
         // (live subscription quota) stays reachable even on days with no
         // local usage — the quota endpoint doesn't depend on local sessions.
-        if store.selectedProvider == .claude || store.selectedProvider == .codex || store.selectedProvider == .kimiCode || store.selectedProvider == .gemini { return false }
+        if store.selectedProvider == .claude || store.selectedProvider == .codex || store.selectedProvider == .kimiCode || store.selectedProvider == .gemini || store.selectedProvider == .antigravity { return false }
         if store.payload.current.cost > 0 || store.payload.current.calls > 0 { return false }
         if providerHasUsageInAllPayload { return false }
         return true
@@ -176,7 +176,9 @@ private struct ScopeSegmentedControl: View {
             )
             .frame(maxWidth: .infinity)
 
-            if store.shouldShowClaudeConfigSelector {
+            if store.shouldShowAntigravityAccountSelector {
+                AntigravityAccountPicker()
+            } else if store.shouldShowClaudeConfigSelector {
                 ClaudeConfigPicker()
             }
         }
@@ -248,6 +250,109 @@ private struct ClaudeConfigPicker: View {
         .menuStyle(.borderlessButton)
         .fixedSize(horizontal: true, vertical: false)
         .help(L("Claude config"))
+    }
+}
+
+private struct AntigravityAccountPicker: View {
+    @Environment(AppStore.self) private var store
+
+    private var selectedOption: AppStore.AntigravityAccountMenuOption? {
+        guard let selected = store.selectedAntigravityAccountId else { return nil }
+        return store.antigravityAccountMenuOptions.first(where: { $0.id == selected })
+    }
+
+    private var selectedLabel: String {
+        selectedOption?.shortName ?? L("All accounts")
+    }
+
+    private var statusDotColor: Color {
+        guard let selectedOption else { return Theme.brandAccent }
+        if selectedOption.isActive { return Theme.semanticSuccess }
+        if selectedOption.isLegacy { return Color.secondary }
+        return Theme.semanticWarning
+    }
+
+    private var nonLegacyOptions: [AppStore.AntigravityAccountMenuOption] {
+        store.antigravityAccountMenuOptions.filter { !$0.isLegacy }
+    }
+
+    private var legacyOption: AppStore.AntigravityAccountMenuOption? {
+        store.antigravityAccountMenuOptions.first(where: \.isLegacy)
+    }
+
+    var body: some View {
+        Menu {
+            Button {
+                store.switchTo(antigravityAccountId: nil)
+            } label: {
+                HStack {
+                    if store.selectedAntigravityAccountId == nil {
+                        Image(systemName: "checkmark")
+                    }
+                    Text(L("All accounts"))
+                }
+            }
+
+            if !nonLegacyOptions.isEmpty {
+                Divider()
+                ForEach(nonLegacyOptions) { option in
+                    Button {
+                        store.switchTo(antigravityAccountId: option.id)
+                    } label: {
+                        HStack {
+                            if store.selectedAntigravityAccountId == option.id {
+                                Image(systemName: "checkmark")
+                            }
+                            Text(AntigravityAccountMenuFormat.menuItemTitle(for: option))
+                        }
+                    }
+                }
+            }
+
+            if let legacy = legacyOption {
+                Divider()
+                Button {
+                    store.switchTo(antigravityAccountId: legacy.id)
+                } label: {
+                    HStack {
+                        if store.selectedAntigravityAccountId == legacy.id {
+                            Image(systemName: "checkmark")
+                        }
+                        Text(AntigravityAccountMenuFormat.menuItemTitle(for: legacy))
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 6, height: 6)
+                Text(selectedLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
+            .frame(width: 126, height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(Color.secondary.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(Color.primary.opacity(0.10), lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        .help(L("Antigravity account"))
     }
 }
 

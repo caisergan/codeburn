@@ -866,6 +866,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "%@에서 워밍을 보냈습니다. 새 창이 아직 표시되지 않습니다.";
 "A 5-hour window is already running, so nothing was sent" = "5시간 창이 이미 진행 중이라 아무것도 보내지 않았습니다";
 "The weekly limit is used up, so nothing was sent" = "주간 한도를 모두 사용해 아무것도 보내지 않았습니다";
+"The signed-in Antigravity account changed, so nothing was sent" = "로그인된 Antigravity 계정이 변경되어 아무것도 보내지 않았습니다";
 "Couldn't read Claude usage on %@, so nothing was sent" = "%@에서 Claude 사용량을 읽지 못해 아무것도 보내지 않았습니다";
 "Claude Code isn't installed there" = "그곳에 Claude Code가 설치되어 있지 않습니다";
 "Claude Code didn't answer" = "Claude Code가 응답하지 않았습니다";
@@ -985,3 +986,35 @@
 "Session numbers" = "세션 수치";
 "Keep Antigravity session numbers live while Antigravity is working" = "Antigravity가 작업하는 동안 세션 수치를 실시간으로 유지";
 "Checks your Antigravity quota every 2 minutes while the app, agy or the IDE is working and for 10 minutes after. Nothing runs while idle." = "앱, agy 또는 IDE가 작업하는 동안과 그 후 10분 동안 2분마다 Antigravity 할당량을 확인합니다. 유휴 상태에서는 아무것도 실행하지 않습니다.";
+
+/* Antigravity multi-account */
+"Account" = "계정";
+"Accounts" = "계정";
+"Accounts (view only)" = "계정(보기 전용)";
+"Active" = "활성";
+"Alias (optional)" = "별칭(선택 사항)";
+"All accounts" = "모든 계정";
+"Antigravity account" = "Antigravity 계정";
+"Archive" = "보관";
+"Archived" = "보관됨";
+"Cached" = "캐시됨";
+"CodeBurn tracks observed Antigravity accounts locally so you can inspect past sessions and cached quota after switching sign-ins. Removing an account only clears CodeBurn's local cache; Antigravity is untouched." = "CodeBurn은 감지된 Antigravity 계정을 로컬에 기록하여 계정을 전환한 뒤에도 이전 세션과 캐시된 할당량을 확인할 수 있게 합니다. 계정을 제거해도 CodeBurn의 로컬 캐시만 삭제되며 Antigravity에는 영향을 주지 않습니다.";
+"Earlier" = "이전";
+"Earlier (before tracking)" = "이전(추적 전)";
+"Last seen %@" = "최근 확인 %@";
+"Loading sessions…" = "세션 불러오는 중…";
+"No Antigravity accounts observed yet. Sign in to Antigravity and CodeBurn will record each account automatically." = "아직 감지된 Antigravity 계정이 없습니다. Antigravity에 로그인하면 CodeBurn이 각 계정을 자동으로 기록합니다.";
+"No quota snapshot cached for this account yet." = "이 계정에 캐시된 할당량 스냅샷이 아직 없습니다.";
+"Past" = "이전";
+"Quota bars aren't available for logs recorded before account tracking." = "계정 추적 이전에 기록된 로그에는 할당량 막대를 표시할 수 없습니다.";
+"Remove cached account?" = "캐시된 계정을 제거할까요?";
+"Rename" = "이름 변경";
+"Save" = "저장";
+"Signed in" = "로그인됨";
+"Signed out of Antigravity" = "Antigravity 로그아웃됨";
+"This only removes %@ from CodeBurn's local cache. Your Antigravity sign-in and conversations are untouched." = "CodeBurn의 로컬 캐시에서 %@만 제거합니다. Antigravity 로그인 및 대화는 그대로 유지됩니다.";
+"Viewing cached account" = "캐시된 계정 보는 중";
+"Viewing cached account · Active: %@" = "캐시된 계정 보는 중 · 활성: %@";
+"Viewing cached account — sign in to this account to warm" = "캐시된 계정 보는 중 — 예열하려면 이 계정으로 로그인하세요";
+"Viewing pre-tracking logs" = "추적 전 로그 보는 중";
+"Viewing pre-tracking logs · Active: %@" = "추적 전 로그 보는 중 · 활성: %@";

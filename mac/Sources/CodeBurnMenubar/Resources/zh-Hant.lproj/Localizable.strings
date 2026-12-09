@@ -862,6 +862,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "已在 %@ 上傳送預熱。新視窗尚未顯示。";
 "A 5-hour window is already running, so nothing was sent" = "5 小時視窗已在執行，因此未傳送任何內容";
 "The weekly limit is used up, so nothing was sent" = "每週額度已用完，因此未傳送任何內容";
+"The signed-in Antigravity account changed, so nothing was sent" = "已登入的 Antigravity 帳號已變更，因此未傳送任何內容";
 "Couldn't read Claude usage on %@, so nothing was sent" = "無法讀取 %@ 上的 Claude 用量，因此未傳送任何內容";
 "Claude Code isn't installed there" = "那裡未安裝 Claude Code";
 "Claude Code didn't answer" = "Claude Code 沒有回應";
@@ -981,3 +982,35 @@
 "Session numbers" = "會話資料";
 "Keep Antigravity session numbers live while Antigravity is working" = "Antigravity 工作時保持會話資料即時更新";
 "Checks your Antigravity quota every 2 minutes while the app, agy or the IDE is working and for 10 minutes after. Nothing runs while idle." = "應用程式、agy 或 IDE 工作期間及之後 10 分鐘內，每 2 分鐘檢查一次 Antigravity 配額。閒置時不執行。";
+
+/* Antigravity multi-account */
+"Account" = "帳號";
+"Accounts" = "帳號";
+"Accounts (view only)" = "帳號（僅檢視）";
+"Active" = "使用中";
+"Alias (optional)" = "別名（選填）";
+"All accounts" = "全部帳號";
+"Antigravity account" = "Antigravity 帳號";
+"Archive" = "封存";
+"Archived" = "已封存";
+"Cached" = "已快取";
+"CodeBurn tracks observed Antigravity accounts locally so you can inspect past sessions and cached quota after switching sign-ins. Removing an account only clears CodeBurn's local cache; Antigravity is untouched." = "CodeBurn 會在本機記錄偵測到的 Antigravity 帳號，讓你在切換登入後仍可檢視過去的會話與快取配額。移除帳號只會清除 CodeBurn 的本機快取，不影響 Antigravity。";
+"Earlier" = "早期";
+"Earlier (before tracking)" = "早期（追蹤前）";
+"Last seen %@" = "上次活躍 %@";
+"Loading sessions…" = "正在載入會話…";
+"No Antigravity accounts observed yet. Sign in to Antigravity and CodeBurn will record each account automatically." = "尚未偵測到 Antigravity 帳號。登入 Antigravity 後，CodeBurn 會自動記錄每個帳號。";
+"No quota snapshot cached for this account yet." = "此帳號尚未快取配額快照。";
+"Past" = "歷史";
+"Quota bars aren't available for logs recorded before account tracking." = "帳號追蹤開始前記錄的日誌沒有可用的配額條。";
+"Remove cached account?" = "移除已快取的帳號？";
+"Rename" = "重新命名";
+"Save" = "儲存";
+"Signed in" = "已登入";
+"Signed out of Antigravity" = "已登出 Antigravity";
+"This only removes %@ from CodeBurn's local cache. Your Antigravity sign-in and conversations are untouched." = "此操作僅會從 CodeBurn 的本機快取中移除 %@，不會影響你的 Antigravity 登入狀態與對話。";
+"Viewing cached account" = "正在檢視快取帳號";
+"Viewing cached account · Active: %@" = "正在檢視快取帳號 · 使用中：%@";
+"Viewing cached account — sign in to this account to warm" = "正在檢視快取帳號 — 登入此帳號後才能預熱";
+"Viewing pre-tracking logs" = "正在檢視追蹤前日誌";
+"Viewing pre-tracking logs · Active: %@" = "正在檢視追蹤前日誌 · 使用中：%@";

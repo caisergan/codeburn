@@ -33,11 +33,13 @@ final class AntigravityRemoteQuotaTests: XCTestCase {
         await AntigravityRemoteQuota.resetCache()
     }
 
-    private static func grantValue(expiry: Date, refresh: String? = "1//refresh-token") -> String {
+    private static func grantValue(expiry: Date, refresh: String? = "1//refresh-token", email: String? = nil) -> String {
         let formatter = ISO8601DateFormatter()
         var token: [String: Any] = ["access_token": "ya29.stored", "token_type": "Bearer", "expiry": formatter.string(from: expiry)]
         if let refresh { token["refresh_token"] = refresh }
-        let json = try! JSONSerialization.data(withJSONObject: ["token": token, "auth_method": "consumer"])
+        var root: [String: Any] = ["token": token, "auth_method": "consumer"]
+        if let email { root["id_token_email"] = email }
+        let json = try! JSONSerialization.data(withJSONObject: root)
         return "go-keyring-base64:" + json.base64EncodedString()
     }
 
@@ -94,6 +96,50 @@ final class AntigravityRemoteQuotaTests: XCTestCase {
     func testRejectsGarbageGrant() {
         XCTAssertNil(AntigravityRemoteQuota.parseGrant("go-keyring-base64:not-base64!"))
         XCTAssertNil(AntigravityRemoteQuota.parseGrant(#"{"token":{"access_token":""}}"#))
+    }
+
+    func testParsesIdTokenEmailFromGrantAndRejectsInvalidEmail() {
+        let withEmail = AntigravityRemoteQuota.parseGrant(Self.grantValue(expiry: Self.now, email: "  Alice@Example.com \n"))
+        XCTAssertEqual(withEmail?.email, "Alice@Example.com")
+
+        let invalidEmail = AntigravityRemoteQuota.parseGrant(Self.grantValue(expiry: Self.now, email: "not-an-email"))
+        XCTAssertNotNil(invalidEmail)
+        XCTAssertNil(invalidEmail?.email)
+
+        let blankEmail = AntigravityRemoteQuota.parseGrant(Self.grantValue(expiry: Self.now, email: "   "))
+        XCTAssertNotNil(blankEmail)
+        XCTAssertNil(blankEmail?.email)
+    }
+
+    func testReadActiveAccountEmailMakesZeroNetworkCalls() async {
+        let recorder = Recorder()
+        let deps = Self.deps(
+            keychain: Self.grantValue(expiry: Self.now.addingTimeInterval(-60), email: "alice@example.com"),
+            recorder: recorder
+        ) { _ in
+            XCTFail("readActiveAccountEmail must never make network requests")
+            return (500, "{}")
+        }
+        let email = await AntigravityRemoteQuota.readActiveAccountEmail(deps: deps)
+        XCTAssertEqual(email, "alice@example.com")
+        XCTAssertTrue(recorder.requests.isEmpty)
+
+        let emptyDeps = Self.deps(keychain: nil, recorder: recorder, handler: Self.defaultHandler)
+        let missing = await AntigravityRemoteQuota.readActiveAccountEmail(deps: emptyDeps)
+        XCTAssertNil(missing)
+    }
+
+    func testFetchPopulatesAccountEmailAndAccountIdFromKeychainGrant() async throws {
+        let recorder = Recorder()
+        let deps = Self.deps(
+            keychain: Self.grantValue(expiry: Self.now.addingTimeInterval(1800), email: "  Alice@Example.com "),
+            recorder: recorder,
+            handler: Self.defaultHandler
+        )
+        let usage = try await AntigravityRemoteQuota.fetch(deps: deps)
+        XCTAssertEqual(usage.source, .remote)
+        XCTAssertEqual(usage.accountEmail, "Alice@Example.com")
+        XCTAssertEqual(usage.accountId, "acc_24df17f4f3d9904d")
     }
 
     // MARK: OAuth client discovery

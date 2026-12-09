@@ -74,6 +74,121 @@ struct DataClientProcessTests {
         #expect(!args.contains("--claude-config-source"))
     }
 
+    @Test("status argv local includes Antigravity account filter and combined omits it")
+    func statusSubcommandAntigravityAccountFilter() {
+        let localArgs = DataClient.statusSubcommand(
+            period: .today,
+            provider: .antigravity,
+            includeOptimize: false,
+            scope: .local,
+            antigravityAccountId: "acc_24df17f4f3d9904d"
+        )
+        #expect(value(after: "--antigravity-account", in: localArgs) == "acc_24df17f4f3d9904d")
+
+        let emptyArgs = DataClient.statusSubcommand(
+            period: .today,
+            provider: .antigravity,
+            includeOptimize: false,
+            scope: .local,
+            antigravityAccountId: ""
+        )
+        #expect(!emptyArgs.contains("--antigravity-account"))
+
+        let combinedArgs = DataClient.statusSubcommand(
+            period: .today,
+            provider: .antigravity,
+            includeOptimize: false,
+            scope: .combined,
+            antigravityAccountId: "acc_24df17f4f3d9904d"
+        )
+        #expect(value(after: "--scope", in: combinedArgs) == "combined")
+        #expect(!combinedArgs.contains("--antigravity-account"))
+    }
+
+    @Test("antigravityLimitsSubcommand adds --account and fetchAntigravityLimits falls back on nonZeroExit")
+    func antigravityLimitsAccountFlagAndFallback() async throws {
+        let scoped = DataClient.antigravityLimitsSubcommand(accountId: "acc_24df17f4f3d9904d")
+        #expect(scoped == ["limits", "--format", "json", "--provider", "antigravity", "--account", "acc_24df17f4f3d9904d"])
+        #expect(ServeConnection.isEligible(scoped))
+        #expect(DataClient.antigravityLimitsSubcommand(accountId: nil) == DataClient.antigravityLimitsSubcommand)
+        #expect(DataClient.antigravityLimitsSubcommand(accountId: "") == DataClient.antigravityLimitsSubcommand)
+
+        let validJSON = try AntigravityLimitsFixture.json()
+        var invocations: [[String]] = []
+        let report = try await DataClient.fetchAntigravityLimits(accountId: "acc_24df17f4f3d9904d") { args in
+            invocations.append(args)
+            if args.contains("--account") {
+                return DataClient.ProcessResult(stdout: Data(), stderr: "unknown option '--account'", exitCode: 1)
+            }
+            return DataClient.ProcessResult(stdout: validJSON, stderr: "", exitCode: 0)
+        }
+        #expect(invocations == [scoped, DataClient.antigravityLimitsSubcommand])
+        #expect(report.plan == "Google AI Pro")
+    }
+
+    @Test("fetchPayload falls back when older CLI rejects --antigravity-account and propagates unrelated errors")
+    func fetchPayloadFallsBackOnOlderCLIAntigravityAccountFlag() async throws {
+        let minimalPayloadJSON = Data("""
+        {
+          "generated": "2026-12-09T14:15:00.000Z",
+          "current": {
+            "label": "Today",
+            "cost": 1.25,
+            "calls": 3,
+            "sessions": 1,
+            "inputTokens": 100,
+            "outputTokens": 50
+          },
+          "optimize": { "findingCount": 0, "savingsUSD": 0, "topFindings": [] },
+          "history": { "daily": [] }
+        }
+        """.utf8)
+
+        var invocations: [[String]] = []
+        let payload = try await DataClient.fetchPayload(
+            period: .today,
+            provider: .antigravity,
+            includeOptimize: false,
+            scope: .local,
+            antigravityAccountId: "acc_24df17f4f3d9904d"
+        ) { args in
+            invocations.append(args)
+            if args.contains("--antigravity-account") {
+                return DataClient.ProcessResult(
+                    stdout: Data(),
+                    stderr: "error: unknown option '--antigravity-account'",
+                    exitCode: 1
+                )
+            }
+            return DataClient.ProcessResult(stdout: minimalPayloadJSON, stderr: "", exitCode: 0)
+        }
+
+        #expect(invocations.count == 2)
+        #expect(invocations[0].contains("--antigravity-account"))
+        #expect(!invocations[1].contains("--antigravity-account"))
+        #expect(payload.current.cost == 1.25)
+
+        // Unrelated non-zero exit must NOT silently fall back.
+        var unrelatedCalls = 0
+        do {
+            _ = try await DataClient.fetchPayload(
+                period: .today,
+                provider: .antigravity,
+                includeOptimize: false,
+                scope: .local,
+                antigravityAccountId: "acc_24df17f4f3d9904d"
+            ) { _ in
+                unrelatedCalls += 1
+                return DataClient.ProcessResult(stdout: Data(), stderr: "fatal: database locked", exitCode: 2)
+            }
+            Issue.record("expected DataClientError.nonZeroExit")
+        } catch let DataClientError.nonZeroExit(code, stderr) {
+            #expect(code == 2)
+            #expect(stderr == "fatal: database locked")
+            #expect(unrelatedCalls == 1)
+        }
+    }
+
     @Test("status argv supports LingTai TUI provider")
     func statusSubcommandSupportsLingTaiTUI() {
         let args = DataClient.statusSubcommand(
