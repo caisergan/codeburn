@@ -2831,38 +2831,106 @@ private struct CopilotPlanInsight: View {
 /// means "sign in to Antigravity once".
 private struct AntigravityPlanInsight: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var warningForeground: Color {
+        let scheme: QuotaWarningPalette.Scheme = colorScheme == .dark ? .dark : .light
+        let rgb = QuotaWarningPalette.foreground(.warning, scheme)
+        return Color(.sRGB, red: rgb.red, green: rgb.green, blue: rgb.blue)
+    }
+
+    private var limitsTaskId: String {
+        let account = store.effectiveAntigravityPlanAccountId ?? ""
+        let fetched = store.displayedAntigravityUsage?.fetchedAt.timeIntervalSince1970 ?? 0
+        return "\(account)|\(fetched)"
+    }
 
     var body: some View {
+        let viewedId = store.effectiveAntigravityPlanAccountId
+        let isLegacy = viewedId == AntigravityAccountIdentity.legacyAccountId
+        let isSignedOut = store.antigravityLoadState == .noCredentials
+        let isInactive = store.isViewingInactiveAntigravityAccount
+        let hasKnownAccounts = !store.antigravityAccountMenuOptions.isEmpty
+        let displayedUsage = store.displayedAntigravityUsage
+
         Group {
-            switch AntigravityQuotaPresentation.planContent(loadState: store.antigravityLoadState, hasUsage: store.antigravityUsage != nil) {
-            case .noCredentials:
-                PlanNoCredentialsView(
-                    title: L("No Antigravity sign-in found"),
-                    message: L("Sign in to the Antigravity app or agy once, then click Try Again. After that, quota loads even while Antigravity is closed.")
-                ) { Task { await store.bootstrapAntigravity() } }
-            case .loading:
-                PlanLoadingView(message: L("Loading Antigravity quota..."))
-            case .failed:
-                PlanFailedView(
-                    error: store.antigravityError
-                ) { Task { await store.refreshAntigravity() } }
-            case .transientFailed:
-                PlanFailedView(
-                    error: store.antigravityError ?? L("Couldn't load Antigravity quota. Retrying.")
-                ) { Task { await store.refreshAntigravity() } }
-            case let .reconnect(reason):
-                PlanReconnectView(
-                    title: L("Reconnect Antigravity"),
-                    reason: reason,
-                    fallback: L("Sign in to Antigravity, then click Reconnect.")
-                ) { Task { await store.bootstrapAntigravity() } }
-            case let .usage(idle):
-                if let usage = store.antigravityUsage {
-                    loadedBody(usage: usage, idle: idle)
+            if isLegacy {
+                archiveOrEmptyCachedBody(isLegacy: true, isSignedOut: isSignedOut)
+            } else if isSignedOut && hasKnownAccounts {
+                if let usage = displayedUsage {
+                    loadedBody(usage: usage, idle: false, isInactive: true, isSignedOut: true)
                 } else {
+                    archiveOrEmptyCachedBody(isLegacy: false, isSignedOut: true)
+                }
+            } else if isInactive {
+                if let usage = displayedUsage {
+                    loadedBody(usage: usage, idle: false, isInactive: true, isSignedOut: false)
+                } else {
+                    archiveOrEmptyCachedBody(isLegacy: false, isSignedOut: false)
+                }
+            } else {
+                switch AntigravityQuotaPresentation.planContent(loadState: store.antigravityLoadState, hasUsage: displayedUsage != nil) {
+                case .noCredentials:
+                    PlanNoCredentialsView(
+                        title: L("No Antigravity sign-in found"),
+                        message: L("Sign in to the Antigravity app or agy once, then click Try Again. After that, quota loads even while Antigravity is closed.")
+                    ) { Task { await store.bootstrapAntigravity() } }
+                case .loading:
                     PlanLoadingView(message: L("Loading Antigravity quota..."))
+                case .failed:
+                    VStack(alignment: .leading, spacing: 10) {
+                        PlanFailedView(
+                            error: store.antigravityError
+                        ) { Task { await store.refreshAntigravity() } }
+                        if hasKnownAccounts {
+                            AntigravitySessionsPlanSection(report: store.antigravityLimits, weekPaces: [:])
+                        }
+                    }
+                case .transientFailed:
+                    VStack(alignment: .leading, spacing: 10) {
+                        PlanFailedView(
+                            error: store.antigravityError ?? L("Couldn't load Antigravity quota. Retrying.")
+                        ) { Task { await store.refreshAntigravity() } }
+                        if hasKnownAccounts {
+                            AntigravitySessionsPlanSection(report: store.antigravityLimits, weekPaces: [:])
+                        }
+                    }
+                case let .reconnect(reason):
+                    VStack(alignment: .leading, spacing: 10) {
+                        PlanReconnectView(
+                            title: L("Reconnect Antigravity"),
+                            reason: reason,
+                            fallback: L("Sign in to Antigravity, then click Reconnect.")
+                        ) { Task { await store.bootstrapAntigravity() } }
+                        if hasKnownAccounts {
+                            AntigravitySessionsPlanSection(report: store.antigravityLimits, weekPaces: [:])
+                        }
+                    }
+                case let .usage(idle):
+                    if let usage = displayedUsage {
+                        loadedBody(usage: usage, idle: idle, isInactive: false, isSignedOut: false)
+                    } else {
+                        PlanLoadingView(message: L("Loading Antigravity quota..."))
+                    }
                 }
             }
+        }
+        .task {
+            // Opening this tab is a look at the quota: run a fast local check
+            // for account switches / sign-in recovery, and refresh if due.
+            if let delegate = NSApp.delegate as? AppDelegate {
+                delegate.refreshAntigravityForViewingIfDue()
+            } else {
+                await store.refreshAntigravity()
+            }
+        }
+        .task(id: limitsTaskId) {
+            if let usage = store.displayedAntigravityUsage, !store.isViewingInactiveAntigravityAccount {
+                projections = Self.projections(usage: usage)
+            } else {
+                projections = [:]
+            }
+            await store.refreshAntigravityLimits(minAge: 30)
         }
     }
 
@@ -2871,30 +2939,179 @@ private struct AntigravityPlanInsight: View {
 
     @State private var projections: [String: WindowProjection] = [:]
 
+    @ViewBuilder
+    private func signedOutBanner() -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text(L("Signed out of Antigravity"))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(warningForeground)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                Task { await store.bootstrapAntigravity() }
+            } label: {
+                Text(L("Reconnect"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Theme.semanticWarning.opacity(0.20))
+                    )
+                    .foregroundStyle(warningForeground)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Theme.semanticWarning.opacity(0.11))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(Theme.semanticWarning.opacity(0.28), lineWidth: 0.5)
+        )
+    }
+
+    @ViewBuilder
+    private func inactiveAccountBanner(isLegacy: Bool) -> some View {
+        let activeShort = store.activeAntigravityAccountOption?.shortName
+        let message: String = {
+            if isLegacy {
+                if let activeShort {
+                    return L("Viewing pre-tracking logs · Active: %@", activeShort)
+                }
+                return L("Viewing pre-tracking logs")
+            }
+            if let activeShort {
+                return L("Viewing cached account · Active: %@", activeShort)
+            }
+            return L("Viewing cached account")
+        }()
+
+        HStack(alignment: .center, spacing: 8) {
+            Text(message)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(warningForeground)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if store.activeAntigravityAccountId != nil {
+                Button {
+                    store.returnToActiveAntigravityAccount()
+                } label: {
+                    Text(L("Active"))
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Theme.semanticWarning.opacity(0.20))
+                        )
+                        .foregroundStyle(warningForeground)
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Theme.semanticWarning.opacity(0.11))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(Theme.semanticWarning.opacity(0.28), lineWidth: 0.5)
+        )
+    }
+
+    @ViewBuilder
+    private func archiveOrEmptyCachedBody(isLegacy: Bool, isSignedOut: Bool) -> some View {
+        let option = store.viewedAntigravityAccountOption
+        let headerTitle = isLegacy
+            ? L("Earlier (before tracking)")
+            : (option?.plan ?? option?.displayName ?? L("Antigravity"))
+        let trailingStatus = isLegacy ? L("Archived") : L("Cached")
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(headerTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.brandAccent)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                Text(trailingStatus)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+            if isSignedOut {
+                signedOutBanner()
+            } else {
+                inactiveAccountBanner(isLegacy: isLegacy)
+            }
+            Text(isLegacy
+                ? L("Quota bars aren't available for logs recorded before account tracking.")
+                : L("No quota snapshot cached for this account yet."))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            AntigravitySessionsPlanSection(report: store.antigravityLimits, weekPaces: [:])
+                .padding(.top, 2)
+        }
+    }
+
     /// Laid out like Claude › Plan: the plan name, Warm and the next reset,
     /// then per quota group a 5-hour and a 7-day bar with its on-pace marker
     /// and spend line, then the Sessions | Weeks section.
     @ViewBuilder
-    private func loadedBody(usage: AntigravityUsage, idle: Bool) -> some View {
+    private func loadedBody(
+        usage: AntigravityUsage,
+        idle: Bool,
+        isInactive: Bool,
+        isSignedOut: Bool
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(usage.plan ?? L("Antigravity"))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.brandAccent)
-                Spacer()
-                AntigravityWarmButton(usage: usage)
-                if let resetsAt = Self.headlineReset(usage: usage) {
-                    Text(L("Resets %@", relativeReset(resetsAt)))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                AntigravityWarmButton(usage: usage, isActiveAccount: !isInactive)
+                if isInactive {
+                    Text(L("as of %@", shortTime(usage.fetchedAt)))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                } else if let next = AntigravityWarmer.shared.nextWarm() {
-                    ClaudeNextWarmLabel(next: next)
-                }
-                if let auto = AntigravityWarmer.shared.autoWarmAt(usage: usage) {
-                    ClaudeAutoWarmLabel(at: auto)
+                        .lineLimit(1)
+                        .fixedSize()
+                } else {
+                    if let resetsAt = Self.headlineReset(usage: usage) {
+                        Text(L("Resets %@", relativeReset(resetsAt)))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    } else if let next = AntigravityWarmer.shared.nextWarm() {
+                        ClaudeNextWarmLabel(next: next)
+                    }
+                    if let auto = AntigravityWarmer.shared.autoWarmAt(usage: usage) {
+                        ClaudeAutoWarmLabel(at: auto)
+                    }
                 }
             }
-            AntigravityWarmBannerRow()
+            if isSignedOut {
+                signedOutBanner()
+            } else if isInactive {
+                inactiveAccountBanner(isLegacy: false)
+            }
+            if !isInactive {
+                AntigravityWarmBannerRow()
+            }
             if usage.groups.isEmpty {
                 // Legacy per-model payload: no 5-hour / weekly split to lay
                 // out, so each model keeps its own row.
@@ -2914,37 +3131,30 @@ private struct AntigravityPlanInsight: View {
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(usage.groups, id: \.id) { group in
-                        groupBars(group, showName: usage.groups.count > 1)
+                        groupBars(
+                            group,
+                            showName: usage.groups.count > 1,
+                            isInactive: isInactive,
+                            referenceNow: isInactive ? usage.fetchedAt : Date()
+                        )
                     }
                 }
             }
-            if idle {
+            if idle && !isInactive {
                 Text(L("Antigravity sign-in unavailable. Sign in to Antigravity to refresh."))
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
             }
-            if AntigravityQuotaPresentation.isStale(fetchedAt: usage.fetchedAt) {
+            if !isInactive && AntigravityQuotaPresentation.isStale(fetchedAt: usage.fetchedAt) {
                 Text(L("as of %@", shortTime(usage.fetchedAt)))
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
             }
-            if let report = store.antigravityLimits {
-                AntigravitySessionsPlanSection(report: report, weekPaces: weekPaces)
-                    .padding(.top, 2)
-            }
-        }
-        .task {
-            // Opening this tab is a look at the quota: read it now (at most
-            // every 30 s) rather than on the next quota-cadence tick.
-            if let delegate = NSApp.delegate as? AppDelegate {
-                delegate.refreshAntigravityForViewingIfDue()
-            } else {
-                await store.refreshAntigravity()
-            }
-        }
-        .task(id: usage.fetchedAt) {
-            projections = Self.projections(usage: usage)
-            await store.refreshAntigravityLimits(minAge: 30)
+            AntigravitySessionsPlanSection(
+                report: store.antigravityLimits,
+                weekPaces: isInactive ? [:] : weekPaces
+            )
+            .padding(.top, 2)
         }
     }
 
@@ -2952,7 +3162,12 @@ private struct AntigravityPlanInsight: View {
     /// "no session running" once the session numbers have loaded) and the
     /// 7-day bar, each with its spend line.
     @ViewBuilder
-    private func groupBars(_ group: AntigravityUsage.Group, showName: Bool) -> some View {
+    private func groupBars(
+        _ group: AntigravityUsage.Group,
+        showName: Bool,
+        isInactive: Bool,
+        referenceNow: Date
+    ) -> some View {
         let report = store.antigravityLimits?.groups.first { $0.id == group.id }?.report
         VStack(alignment: .leading, spacing: 8) {
             if showName {
@@ -2961,11 +3176,16 @@ private struct AntigravityPlanInsight: View {
                     .foregroundStyle(.tertiary)
             }
             if let fiveHour = group.fiveHour {
-                if group.isFiveHourIdle(now: Date()), report != nil {
+                if group.isFiveHourIdle(now: referenceNow), report != nil {
                     VStack(spacing: 3) { ClaudeNoSessionRow() }
                 } else {
                     VStack(spacing: 3) {
-                        UtilizationRow(label: L("5-hour window"), percent: fiveHour.usedPercent, resetsAt: fiveHour.resetsAt, projection: projections["\(group.id)_five_hour"])
+                        UtilizationRow(
+                            label: L("5-hour window"),
+                            percent: fiveHour.usedPercent,
+                            resetsAt: fiveHour.resetsAt,
+                            projection: isInactive ? nil : projections["\(group.id)_five_hour"]
+                        )
                         if let session = report?.current.session {
                             ClaudeSessionSpendLine(session: session)
                         }
@@ -2974,7 +3194,12 @@ private struct AntigravityPlanInsight: View {
             }
             if let weekly = group.weekly {
                 VStack(spacing: 3) {
-                    UtilizationRow(label: L("7-day total"), percent: weekly.usedPercent, resetsAt: weekly.resetsAt, projection: projections["\(group.id)_weekly"])
+                    UtilizationRow(
+                        label: L("7-day total"),
+                        percent: weekly.usedPercent,
+                        resetsAt: weekly.resetsAt,
+                        projection: isInactive ? nil : projections["\(group.id)_weekly"]
+                    )
                     if let week = report?.current.week {
                         ClaudeWeekSpendLine(week: week)
                     }

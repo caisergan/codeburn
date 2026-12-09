@@ -37,19 +37,22 @@ struct PayloadCacheKey: Hashable {
     let day: String?
     let days: Set<String>
     let claudeConfigSourceId: String?
+    let antigravityAccountId: String?
 
     init(scope: MenubarScope = .local,
          period: Period,
          provider: ProviderFilter,
          day: String? = nil,
          days: Set<String> = [],
-         claudeConfigSourceId: String? = nil) {
+         claudeConfigSourceId: String? = nil,
+         antigravityAccountId: String? = nil) {
         self.scope = scope
         self.period = period
         self.provider = provider
         self.day = days.count <= 1 ? (day ?? days.first) : nil
         self.days = days.count > 1 ? days : []
         self.claudeConfigSourceId = claudeConfigSourceId
+        self.antigravityAccountId = antigravityAccountId
     }
 
     var label: String {
@@ -233,26 +236,52 @@ final class AppStore {
     // app's local language server, which is prompt-free, so we start dormant
     // and auto-activate (probe) on the first refresh tick.
     var antigravityLoadState: SubscriptionLoadState = .dormant
-    /// Antigravity 5-hour sessions and weeks per quota group, from
-    /// `codeburn limits --provider antigravity`. Nil until the first answer.
-    var antigravityLimits: AntigravityLimitsReport?
-    @ObservationIgnored private var antigravityLimitsTask: Task<Void, Never>?
-    @ObservationIgnored private var antigravityLimitsFetchedAt: Date?
-    /// A CLI without `limits --provider` is asked again only after this.
-    @ObservationIgnored private var antigravityLimitsRetryAfter: Date?
-    /// Every quota read, logged for the session numbers. Injectable for tests.
-    @ObservationIgnored var antigravityUsageFetcher: @Sendable () async throws -> AntigravityUsage = {
-        do {
-            let usage = try await AntigravitySubscriptionService.refresh()
-            await AntigravityLimitReadingLog.record(usage)
-            return usage
-        } catch {
-            await AntigravityLimitReadingLog.recordFailure(error)
-            throw error
+    /// Observed Antigravity accounts & cached quota snapshots, shared with the CLI.
+    var antigravityAccountsRegistry: AntigravityAccountStore.AccountsRegistry = .empty
+    /// Account scope for all Antigravity views (`nil` = All accounts on non-Plan tabs;
+    /// `"acc_..."` or `"legacy"` = filtered to that account).
+    var selectedAntigravityAccountId: String? = nil
+    /// Account inspected in Plan & Sessions|Weeks (`nil` = follow active signed-in account;
+    /// `"acc_..."` or `"legacy"` = pinned to inspect that account's cached quota and logs).
+    var selectedAntigravityPlanAccountId: String? = nil
+    /// Per-account cache of `codeburn limits --provider antigravity` reports,
+    /// keyed by account id (or `"__default__"` before any account is known).
+    /// Switching accounts never flashes the previous account's sessions under
+    /// the newly selected account's quota bars.
+    private static let defaultAntigravityLimitsKey = "__default__"
+    private var antigravityLimitsByAccount: [String: AntigravityLimitsReport] = [:]
+    var isAntigravityLimitsLoading = false
+    /// Antigravity 5-hour sessions and weeks for the currently viewed Plan account.
+    var antigravityLimits: AntigravityLimitsReport? {
+        get { antigravityLimitsByAccount[antigravityLimitsCacheKey] }
+        set {
+            let key = antigravityLimitsCacheKey
+            if let newValue {
+                antigravityLimitsByAccount[key] = newValue
+            } else {
+                antigravityLimitsByAccount.removeValue(forKey: key)
+            }
         }
     }
-    @ObservationIgnored var antigravityLimitsFetcher: @Sendable () async throws -> AntigravityLimitsReport = {
-        try await DataClient.fetchAntigravityLimits()
+    private var antigravityLimitsCacheKey: String {
+        effectiveAntigravityPlanAccountId ?? Self.defaultAntigravityLimitsKey
+    }
+    @ObservationIgnored private var antigravityLimitsTask: Task<Void, Never>?
+    @ObservationIgnored private var antigravityLimitsFetchedAtByAccount: [String: Date] = [:]
+    @ObservationIgnored private var antigravityLimitsGeneration: UInt64 = 0
+    /// A CLI without `limits --provider` is asked again only after this.
+    @ObservationIgnored private var antigravityLimitsRetryAfter: Date?
+    /// Injectable store seam so tests run against an isolated temporary directory.
+    @ObservationIgnored var antigravityAccountStore: AntigravityAccountStore = .shared
+    /// Injectable reading-log seam so tests never pollute `~/.cache/codeburn/`.
+    @ObservationIgnored var antigravityLimitReadingLog: ClaudeLimitReadingLog = AntigravityLimitReadingLog.shared
+    /// Live quota read seam. Injectable for tests; readings are persisted once by
+    /// `bootstrapAntigravity()` / `refreshAntigravityReportingSuccess()`.
+    @ObservationIgnored var antigravityUsageFetcher: @Sendable () async throws -> AntigravityUsage = {
+        try await AntigravitySubscriptionService.refresh()
+    }
+    @ObservationIgnored var antigravityLimitsFetcher: @Sendable (_ accountId: String?) async throws -> AntigravityLimitsReport = { accountId in
+        try await DataClient.fetchAntigravityLimits(accountId: accountId)
     }
 
     /// Runtime state for providers that do not use one of the original native
@@ -386,6 +415,11 @@ final class AppStore {
         PayloadCacheKey(scope: .local, period: menubarPeriod, provider: .all, day: nil, claudeConfigSourceId: selectedClaudeConfigSourceId)
     }
 
+    private var effectiveAntigravityAccountId: String? {
+        guard selectedProvider == .antigravity, effectiveSelectedScope == .local else { return nil }
+        return selectedAntigravityAccountId
+    }
+
     private var currentKey: PayloadCacheKey {
         PayloadCacheKey(
             scope: effectiveSelectedScope,
@@ -393,7 +427,8 @@ final class AppStore {
             provider: selectedProvider,
             day: selectedDay,
             days: selectedDays,
-            claudeConfigSourceId: selectedClaudeConfigSourceId
+            claudeConfigSourceId: selectedClaudeConfigSourceId,
+            antigravityAccountId: effectiveAntigravityAccountId
         )
     }
 
@@ -404,7 +439,8 @@ final class AppStore {
             provider: selectedProvider,
             day: selectedDay,
             days: selectedDays,
-            claudeConfigSourceId: selectedClaudeConfigSourceId
+            claudeConfigSourceId: selectedClaudeConfigSourceId,
+            antigravityAccountId: selectedProvider == .antigravity ? selectedAntigravityAccountId : nil
         )
     }
 
@@ -441,7 +477,8 @@ final class AppStore {
                         optimize: localPayload.optimize,
                         history: localPayload.history,
                         combined: combined,
-                        claudeConfigs: localPayload.claudeConfigs
+                        claudeConfigs: localPayload.claudeConfigs,
+                        antigravityAccounts: localPayload.antigravityAccounts
                     )
                 }
                 return localPayload
@@ -621,8 +658,9 @@ final class AppStore {
                                     day: String? = nil,
                                     days: Set<String> = [],
                                     claudeConfigSourceId: String? = nil,
+                                    antigravityAccountId: String? = nil,
                                     fetchedAt: Date) {
-        cache[PayloadCacheKey(scope: scope, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)] = CachedPayload(payload: payload, fetchedAt: fetchedAt)
+        cache[PayloadCacheKey(scope: scope, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId, antigravityAccountId: antigravityAccountId)] = CachedPayload(payload: payload, fetchedAt: fetchedAt)
     }
 
     func cachedPayloadForTesting(scope: MenubarScope = .local,
@@ -630,8 +668,9 @@ final class AppStore {
                                  provider: ProviderFilter,
                                  day: String? = nil,
                                  days: Set<String> = [],
-                                 claudeConfigSourceId: String? = nil) -> MenubarPayload? {
-        cache[PayloadCacheKey(scope: scope, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)]?.payload
+                                 claudeConfigSourceId: String? = nil,
+                                 antigravityAccountId: String? = nil) -> MenubarPayload? {
+        cache[PayloadCacheKey(scope: scope, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId, antigravityAccountId: antigravityAccountId)]?.payload
     }
 
     func providerPayloadContradictsAllForTesting(_ payload: MenubarPayload,
@@ -640,7 +679,8 @@ final class AppStore {
                                                   provider: ProviderFilter,
                                                   day: String? = nil,
                                                   days: Set<String> = [],
-                                                  claudeConfigSourceId: String? = nil) -> Bool {
+                                                  claudeConfigSourceId: String? = nil,
+                                                  antigravityAccountId: String? = nil) -> Bool {
         providerPayloadContradictsAll(
             payload,
             for: PayloadCacheKey(
@@ -649,7 +689,8 @@ final class AppStore {
                 provider: provider,
                 day: day,
                 days: days,
-                claudeConfigSourceId: claudeConfigSourceId
+                claudeConfigSourceId: claudeConfigSourceId,
+                antigravityAccountId: antigravityAccountId
             )
         )
     }
@@ -777,6 +818,7 @@ final class AppStore {
         }
         if scope == .combined {
             selectedClaudeConfigSourceId = nil
+            selectedAntigravityAccountId = nil
         }
 #if DEBUG
         if refreshSuppressedForTesting { return }
@@ -797,6 +839,10 @@ final class AppStore {
         if provider != .all && provider != .claude {
             selectedClaudeConfigSourceId = nil
         }
+        // An Antigravity account scope only applies to Antigravity views.
+        if provider != .antigravity {
+            selectedAntigravityAccountId = nil
+        }
         startInteractiveSelectionRefresh()
     }
 
@@ -806,6 +852,7 @@ final class AppStore {
         if claudeConfigSourceId != nil {
             selectedProvider = .all
             selectedScope = .local
+            selectedAntigravityAccountId = nil
         }
         startInteractiveSelectionRefresh()
     }
@@ -819,8 +866,48 @@ final class AppStore {
         }
         if scope == .combined {
             selectedClaudeConfigSourceId = nil
+            selectedAntigravityAccountId = nil
         }
         startInteractiveSelectionRefresh()
+    }
+
+    /// Read-only view selection inside CodeBurn — never modifies Antigravity's
+    /// active sign-in. Selecting `nil` shows all accounts across non-Plan tabs
+    /// and follows the active signed-in account in Plan; selecting a specific
+    /// account (or `"legacy"`) scopes both the Antigravity tabs and Plan/Sessions.
+    func switchTo(antigravityAccountId: String?) {
+        if let id = antigravityAccountId {
+            guard selectedAntigravityAccountId != id
+                || selectedAntigravityPlanAccountId != id
+                || selectedScope == .combined else { return }
+            selectedAntigravityAccountId = id
+            selectedAntigravityPlanAccountId = id
+            if selectedScope == .combined {
+                selectedScope = .local
+            }
+        } else {
+            guard selectedAntigravityAccountId != nil
+                || selectedAntigravityPlanAccountId != nil else { return }
+            selectedAntigravityAccountId = nil
+            selectedAntigravityPlanAccountId = nil
+        }
+        startInteractiveSelectionRefresh()
+        Task { [weak self] in
+            await self?.refreshAntigravityLimits(force: true)
+        }
+    }
+
+    /// Returns Plan (and the top scope selector, if narrowed to an account)
+    /// back to the currently active signed-in Antigravity account.
+    func returnToActiveAntigravityAccount() {
+        selectedAntigravityPlanAccountId = nil
+        if selectedAntigravityAccountId != nil {
+            selectedAntigravityAccountId = activeAntigravityAccountId
+        }
+        startInteractiveSelectionRefresh()
+        Task { [weak self] in
+            await self?.refreshAntigravityLimits(force: true)
+        }
     }
 
     private func startInteractiveSelectionRefresh() {
@@ -834,8 +921,9 @@ final class AppStore {
         let day = selectedDay
         let days = selectedDays
         let claudeConfigSourceId = selectedClaudeConfigSourceId
-        let key = PayloadCacheKey(scope: scope, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)
-        let localKey = PayloadCacheKey(scope: .local, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)
+        let antigravityAccountId = effectiveAntigravityAccountId
+        let key = PayloadCacheKey(scope: scope, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId, antigravityAccountId: antigravityAccountId)
+        let localKey = PayloadCacheKey(scope: .local, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId, antigravityAccountId: provider == .antigravity ? selectedAntigravityAccountId : nil)
         let allKey = PayloadCacheKey(scope: .local, period: period, provider: .all, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)
         switchTask = Task { [weak self] in
             guard let self else { return }
@@ -1066,8 +1154,11 @@ final class AppStore {
     /// contract that prevents a provider tab advertising spend and then opening
     /// onto a fabricated zero.
     private func providerPayloadContradictsAll(_ payload: MenubarPayload, for key: PayloadCacheKey) -> Bool {
+        // A single-account Antigravity slice can legitimately report $0 / 0 calls
+        // while the all-accounts all-provider payload has usage from another account.
         guard key.scope == .local,
-              key.provider != .all else { return false }
+              key.provider != .all,
+              key.antigravityAccountId == nil else { return false }
 
         let allKey = PayloadCacheKey(
             scope: .local,
@@ -1122,6 +1213,7 @@ final class AppStore {
             includeOptimize: includeOptimize,
             scope: key.scope,
             claudeConfigSourceId: key.claudeConfigSourceId,
+            antigravityAccountId: key.antigravityAccountId,
             qualityOfService: qualityOfService
         )
         // The all-provider slice is the evidence providerPayloadContradictsAll
@@ -1141,6 +1233,7 @@ final class AppStore {
             includeOptimize: includeOptimize,
             scope: key.scope,
             claudeConfigSourceId: key.claudeConfigSourceId,
+            antigravityAccountId: key.antigravityAccountId,
             bypassResident: true,
             qualityOfService: qualityOfService
         )
@@ -1230,13 +1323,15 @@ final class AppStore {
     }
 
     private func refreshSelectionQuietly(scope: MenubarScope, force: Bool = false) async {
+        let antigravityAccountId = (selectedProvider == .antigravity && scope == .local) ? selectedAntigravityAccountId : nil
         let scopedKey = PayloadCacheKey(
             scope: scope,
             period: selectedPeriod,
             provider: selectedProvider,
             day: selectedDay,
             days: selectedDays,
-            claudeConfigSourceId: selectedClaudeConfigSourceId
+            claudeConfigSourceId: selectedClaudeConfigSourceId,
+            antigravityAccountId: antigravityAccountId
         )
         let localKey = PayloadCacheKey(
             scope: .local,
@@ -1244,7 +1339,8 @@ final class AppStore {
             provider: scopedKey.provider,
             day: scopedKey.day,
             days: scopedKey.days,
-            claudeConfigSourceId: scopedKey.claudeConfigSourceId
+            claudeConfigSourceId: scopedKey.claudeConfigSourceId,
+            antigravityAccountId: scopedKey.antigravityAccountId
         )
         let allKey = PayloadCacheKey(
             scope: .local,
@@ -2161,6 +2257,398 @@ final class AppStore {
 
     // MARK: - Antigravity
 
+    struct AntigravityAccountMenuOption: Identifiable, Hashable, Sendable {
+        let id: String
+        let displayName: String
+        let shortName: String
+        let email: String?
+        let plan: String?
+        let lastSeenAt: Date?
+        let isActive: Bool
+        let isLegacy: Bool
+    }
+
+    static func antigravityShortName(forEmail email: String?) -> String? {
+        guard let clean = AntigravityAccountIdentity.cleanEmail(email),
+              let at = clean.firstIndex(of: "@") else { return nil }
+        let local = String(clean[..<at]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return local.isEmpty ? clean : local
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        return value
+    }
+
+    var activeAntigravityAccountId: String? {
+        // When explicitly disconnected or signed out, nobody is actively signed in.
+        if case .notBootstrapped = antigravityLoadState { return nil }
+        if case .noCredentials = antigravityLoadState { return nil }
+        if let id = Self.nonEmpty(antigravityUsage?.accountId) { return id }
+        if let id = AntigravityAccountIdentity.optionalAccountId(forEmail: antigravityUsage?.accountEmail) { return id }
+        if let id = Self.nonEmpty(antigravityAccountsRegistry.activeAccountId) { return id }
+        for report in antigravityLimitsByAccount.values {
+            if let id = Self.nonEmpty(report.activeAccountId) { return id }
+        }
+        return Self.nonEmpty(payload.antigravityAccounts?.activeId)
+    }
+
+    /// Last known signed-in account id, preserved even across a transient
+    /// `.noCredentials` sign-out gap so auto-follow detects Account A -> B.
+    private var lastKnownActiveAntigravityAccountId: String? {
+        activeAntigravityAccountId
+            ?? Self.nonEmpty(antigravityAccountsRegistry.activeAccountId)
+    }
+
+    var effectiveAntigravityPlanAccountId: String? {
+        if let selected = selectedAntigravityPlanAccountId {
+            return selected
+        }
+        if let active = activeAntigravityAccountId {
+            return active
+        }
+        if case .noCredentials = antigravityLoadState {
+            return Self.nonEmpty(antigravityAccountsRegistry.activeAccountId)
+                ?? antigravityAccountMenuOptions.first?.id
+        }
+        return nil
+    }
+
+    var isViewingInactiveAntigravityAccount: Bool {
+        guard let viewed = effectiveAntigravityPlanAccountId else { return false }
+        return viewed != activeAntigravityAccountId
+    }
+
+    var displayedAntigravityUsage: AntigravityUsage? {
+        guard let viewed = effectiveAntigravityPlanAccountId else {
+            return antigravityUsage
+        }
+        if viewed == AntigravityAccountIdentity.legacyAccountId {
+            return nil
+        }
+        if !isViewingInactiveAntigravityAccount {
+            if let live = antigravityUsage {
+                return live
+            }
+            if let record = antigravityAccountsRegistry.accounts[viewed],
+               let quota = record.lastQuota {
+                return quota.toUsage(
+                    accountEmail: record.email,
+                    accountId: record.id,
+                    fallbackPlan: record.plan
+                )
+            }
+            return nil
+        }
+        guard let record = antigravityAccountsRegistry.accounts[viewed],
+              let quota = record.lastQuota else {
+            return nil
+        }
+        return quota.toUsage(
+            accountEmail: record.email,
+            accountId: record.id,
+            fallbackPlan: record.plan
+        )
+    }
+
+    var antigravityAccountMenuOptions: [AntigravityAccountMenuOption] {
+        struct Draft {
+            var id: String
+            var email: String?
+            var label: String?
+            var plan: String?
+            var lastSeenAt: Date?
+            var isLegacy: Bool
+        }
+
+        var drafts: [String: Draft] = [:]
+        var includeLegacy = false
+
+        func upsert(
+            id: String,
+            email: String?,
+            label: String?,
+            plan: String?,
+            lastSeenAt: Date?,
+            isLegacy: Bool,
+            preferIncomingLabel: Bool = false
+        ) {
+            let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedId.isEmpty else { return }
+            if isLegacy || trimmedId == AntigravityAccountIdentity.legacyAccountId {
+                includeLegacy = true
+                return
+            }
+            let cleanEmail = AntigravityAccountIdentity.cleanEmail(email)
+            let cleanLabel: String? = {
+                guard let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+                return trimmed
+            }()
+            let cleanPlan: String? = {
+                guard let trimmed = plan?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+                return trimmed
+            }()
+            if var existing = drafts[trimmedId] {
+                if existing.email == nil { existing.email = cleanEmail }
+                if preferIncomingLabel {
+                    if let cleanLabel { existing.label = cleanLabel }
+                } else if existing.label == nil {
+                    existing.label = cleanLabel
+                }
+                if existing.plan == nil { existing.plan = cleanPlan }
+                if let incoming = lastSeenAt {
+                    existing.lastSeenAt = existing.lastSeenAt.map { max($0, incoming) } ?? incoming
+                }
+                drafts[trimmedId] = existing
+            } else {
+                drafts[trimmedId] = Draft(
+                    id: trimmedId,
+                    email: cleanEmail,
+                    label: cleanLabel,
+                    plan: cleanPlan,
+                    lastSeenAt: lastSeenAt,
+                    isLegacy: false
+                )
+            }
+        }
+
+        // 1. Local registry is authoritative for custom labels, emails, and cached metadata.
+        for record in antigravityAccountsRegistry.accounts.values {
+            upsert(
+                id: record.id,
+                email: record.email,
+                label: record.label,
+                plan: record.plan,
+                lastSeenAt: record.lastSeenAt,
+                isLegacy: false,
+                preferIncomingLabel: true
+            )
+        }
+
+        // 2. Live usage ensures the active signed-in account appears immediately.
+        if let usage = antigravityUsage {
+            let liveId = usage.accountId.flatMap { $0.isEmpty ? nil : $0 }
+                ?? AntigravityAccountIdentity.optionalAccountId(forEmail: usage.accountEmail)
+            if let liveId {
+                upsert(
+                    id: liveId,
+                    email: usage.accountEmail,
+                    label: nil,
+                    plan: usage.plan,
+                    lastSeenAt: usage.fetchedAt,
+                    isLegacy: false
+                )
+            }
+        }
+
+        // 3. Limits report accounts across all cached per-account reports (so
+        // switching to an account whose limits are still loading doesn't hide
+        // `"legacy"` or other accounts temporarily).
+        for report in antigravityLimitsByAccount.values {
+            for summary in report.accounts ?? [] {
+                let legacy = summary.isLegacy == true || summary.id == AntigravityAccountIdentity.legacyAccountId
+                if legacy {
+                    if summary.hasReadings || summary.hasCalls {
+                        includeLegacy = true
+                    }
+                    continue
+                }
+                upsert(
+                    id: summary.id,
+                    email: summary.email,
+                    label: summary.label,
+                    plan: summary.plan,
+                    lastSeenAt: summary.lastSeenAt,
+                    isLegacy: false
+                )
+            }
+        }
+
+        // 4. Payload account selector options (fall back to periodAll / today payloads during transitions).
+        let payloadOptions = payload.antigravityAccounts?.options
+            ?? periodAllPayload?.antigravityAccounts?.options
+            ?? todayPayload?.antigravityAccounts?.options
+            ?? []
+        for option in payloadOptions {
+            let legacy = option.isLegacy || option.id == AntigravityAccountIdentity.legacyAccountId
+            if legacy {
+                includeLegacy = true
+                continue
+            }
+            // Payload options carry a display label that may equal the email when no alias is set.
+            let customLabel: String? = {
+                let trimmed = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                if let email = option.email, trimmed.caseInsensitiveCompare(email) == .orderedSame {
+                    return nil
+                }
+                return trimmed
+            }()
+            upsert(
+                id: option.id,
+                email: option.email,
+                label: customLabel,
+                plan: option.plan,
+                lastSeenAt: nil,
+                isLegacy: false
+            )
+        }
+
+        if selectedAntigravityAccountId == AntigravityAccountIdentity.legacyAccountId
+            || selectedAntigravityPlanAccountId == AntigravityAccountIdentity.legacyAccountId {
+            includeLegacy = true
+        }
+
+        let activeId = activeAntigravityAccountId
+        var options = drafts.values.map { draft -> AntigravityAccountMenuOption in
+            let displayName = draft.label ?? draft.email ?? draft.id
+            let shortName = draft.label ?? Self.antigravityShortName(forEmail: draft.email) ?? draft.email ?? draft.id
+            return AntigravityAccountMenuOption(
+                id: draft.id,
+                displayName: displayName,
+                shortName: shortName,
+                email: draft.email,
+                plan: draft.plan,
+                lastSeenAt: draft.lastSeenAt,
+                isActive: draft.id == activeId,
+                isLegacy: false
+            )
+        }
+
+        options.sort { lhs, rhs in
+            if lhs.isActive != rhs.isActive { return lhs.isActive }
+            let lhsSeen = lhs.lastSeenAt ?? .distantPast
+            let rhsSeen = rhs.lastSeenAt ?? .distantPast
+            if lhsSeen != rhsSeen { return lhsSeen > rhsSeen }
+            let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.id < rhs.id
+        }
+
+        if includeLegacy {
+            options.append(
+                AntigravityAccountMenuOption(
+                    id: AntigravityAccountIdentity.legacyAccountId,
+                    displayName: L("Earlier (before tracking)"),
+                    shortName: L("Earlier"),
+                    email: nil,
+                    plan: nil,
+                    lastSeenAt: nil,
+                    isActive: false,
+                    isLegacy: true
+                )
+            )
+        }
+
+        return options
+    }
+
+    var activeAntigravityAccountOption: AntigravityAccountMenuOption? {
+        antigravityAccountMenuOptions.first(where: \.isActive)
+    }
+
+    var viewedAntigravityAccountOption: AntigravityAccountMenuOption? {
+        guard let viewed = effectiveAntigravityPlanAccountId else { return nil }
+        return antigravityAccountMenuOptions.first(where: { $0.id == viewed })
+    }
+
+    var shouldShowAntigravityAccountSelector: Bool {
+        selectedProvider == .antigravity && !antigravityAccountMenuOptions.isEmpty
+    }
+
+    func loadAntigravityAccountsRegistry() async {
+        antigravityAccountsRegistry = await antigravityAccountStore.snapshot()
+    }
+
+    /// Reconciles an FSEvents / Keychain-observed active account change before
+    /// live quota finishes refreshing, clearing stale live usage from the old
+    /// account so Plan never flashes Account A's bars or sessions while Account B loads.
+    func handleAntigravityActivityAccountChange(observedId: String, previousActiveId: String?) async {
+        let effectivePrevious = previousActiveId ?? lastKnownActiveAntigravityAccountId
+        antigravityAccountsRegistry = await antigravityAccountStore.snapshot()
+        if let currentLiveId = antigravityUsage?.accountId, currentLiveId != observedId {
+            antigravityUsage = nil
+        }
+        applyAntigravityActiveSwitchAutoFollow(previousActiveId: effectivePrevious, newActiveId: observedId)
+    }
+
+    func renameAntigravityAccount(id: String, label: String?) async {
+        await antigravityAccountStore.renameAccount(id: id, label: label)
+        antigravityAccountsRegistry = await antigravityAccountStore.snapshot()
+    }
+
+    func removeAntigravityAccount(id: String) async {
+        await antigravityAccountStore.removeAccount(id: id)
+        antigravityAccountsRegistry = await antigravityAccountStore.snapshot()
+        antigravityLimitsByAccount.removeValue(forKey: id)
+        antigravityLimitsFetchedAtByAccount.removeValue(forKey: id)
+        var selectionChanged = false
+        if selectedAntigravityAccountId == id {
+            selectedAntigravityAccountId = nil
+            selectionChanged = true
+        }
+        if selectedAntigravityPlanAccountId == id {
+            selectedAntigravityPlanAccountId = nil
+            selectionChanged = true
+        }
+        if selectionChanged {
+            startInteractiveSelectionRefresh()
+        }
+        await refreshAntigravityLimits(force: true)
+    }
+
+    @discardableResult
+    private func applyAntigravityActiveSwitchAutoFollow(
+        previousActiveId: String?,
+        newActiveId: String?
+    ) -> Bool {
+        guard let previousActiveId, let newActiveId, previousActiveId != newActiveId else {
+            return false
+        }
+        var shouldRefreshPayload = false
+        if selectedAntigravityPlanAccountId == previousActiveId {
+            selectedAntigravityPlanAccountId = newActiveId
+        }
+        if selectedAntigravityAccountId == previousActiveId {
+            selectedAntigravityAccountId = newActiveId
+            shouldRefreshPayload = true
+        }
+        if shouldRefreshPayload && selectedProvider == .antigravity {
+            startInteractiveSelectionRefresh()
+        }
+        return true
+    }
+
+    private func recordAndApplyAntigravityUsage(
+        _ usage: AntigravityUsage,
+        previousActiveId: String?,
+        generation: Int
+    ) async {
+        antigravityUsage = usage
+        antigravityError = nil
+        antigravityLoadState = .loaded
+
+        let storeRef = antigravityAccountStore
+        let readingLog = antigravityLimitReadingLog
+        _ = await storeRef.recordUsage(usage)
+        await AntigravityLimitReadingLog.record(usage, log: readingLog)
+
+        guard generation == antigravityRefreshGen else { return }
+        antigravityAccountsRegistry = await storeRef.snapshot()
+        guard generation == antigravityRefreshGen else { return }
+
+        let newActiveId = usage.accountId.flatMap { $0.isEmpty ? nil : $0 }
+            ?? AntigravityAccountIdentity.optionalAccountId(forEmail: usage.accountEmail)
+        let activeChanged = applyAntigravityActiveSwitchAutoFollow(
+            previousActiveId: previousActiveId,
+            newActiveId: newActiveId
+        )
+
+        if activeChanged || !isViewingInactiveAntigravityAccount || antigravityLimits == nil {
+            Task { [weak self] in await self?.refreshAntigravityLimits(force: true) }
+        }
+    }
+
     /// No credential dance at all: discovery is `ps` + loopback probes of the
     /// local language server, so the first refresh tick activates dormant
     /// state, like Kimi/Gemini/Copilot.
@@ -2168,19 +2656,19 @@ final class AppStore {
         // Capture the generation before the await so a disconnect that lands
         // mid-fetch cannot be resurrected into .loaded when the fetch returns.
         let gen = antigravityRefreshGen
+        let previousActiveId = lastKnownActiveAntigravityAccountId
+        let readingLog = antigravityLimitReadingLog
         antigravityLoadState = .bootstrapping
         do {
             let usage = try await antigravityUsageFetcher()
             guard gen == antigravityRefreshGen else { return }
-            antigravityUsage = usage
-            antigravityError = nil
-            antigravityLoadState = .loaded
-            // A new reading changes the session numbers.
-            Task { [weak self] in await self?.refreshAntigravityLimits(force: true) }
+            await recordAndApplyAntigravityUsage(usage, previousActiveId: previousActiveId, generation: gen)
         } catch let err as AntigravitySubscriptionService.FetchError {
+            await AntigravityLimitReadingLog.recordFailure(err, accountId: previousActiveId, log: readingLog)
             guard gen == antigravityRefreshGen else { return }
             applyAntigravityFetchError(err)
         } catch {
+            await AntigravityLimitReadingLog.recordFailure(error, accountId: previousActiveId, log: readingLog)
             guard gen == antigravityRefreshGen else { return }
             antigravityError = sanitizeForUI(error.localizedDescription)
             antigravityLoadState = .failed
@@ -2201,20 +2689,21 @@ final class AppStore {
         // credential file to poll for, the probe IS the availability check.
         if case .notBootstrapped = antigravityLoadState { return false }
         let gen = antigravityRefreshGen
+        let previousActiveId = lastKnownActiveAntigravityAccountId
+        let readingLog = antigravityLimitReadingLog
         if antigravityUsage == nil { antigravityLoadState = .loading }
         do {
             let usage = try await antigravityUsageFetcher()
             guard gen == antigravityRefreshGen else { return false }
-            antigravityUsage = usage
-            antigravityError = nil
-            antigravityLoadState = .loaded
-            Task { [weak self] in await self?.refreshAntigravityLimits(force: true) }
-            return true
+            await recordAndApplyAntigravityUsage(usage, previousActiveId: previousActiveId, generation: gen)
+            return antigravityLoadState == .loaded
         } catch let err as AntigravitySubscriptionService.FetchError {
+            await AntigravityLimitReadingLog.recordFailure(err, accountId: previousActiveId, log: readingLog)
             guard gen == antigravityRefreshGen else { return false }
             applyAntigravityFetchError(err)
             return false
         } catch {
+            await AntigravityLimitReadingLog.recordFailure(error, accountId: previousActiveId, log: readingLog)
             guard gen == antigravityRefreshGen else { return false }
             antigravityError = sanitizeForUI(error.localizedDescription)
             antigravityLoadState = .failed
@@ -2222,45 +2711,86 @@ final class AppStore {
         }
     }
 
-    /// Refreshes `antigravityLimits`, at most once per `minAge` unless forced.
-    /// Single-flight, like `refreshClaudeLimits`. Skipped until Antigravity
-    /// quota has loaded once: without a sign-in there are no readings to
-    /// measure against.
+    /// Refreshes `antigravityLimits` for the currently viewed Plan account, at
+    /// most once per `minAge` unless forced or that account has no cached
+    /// report yet. Uses a generation counter + target-account check so rapid
+    /// dropdown switches never let a late-arriving response overwrite a newer
+    /// account's report.
     func refreshAntigravityLimits(force: Bool = false, minAge: TimeInterval = 60) async {
-        guard antigravityUsage != nil else { return }
-        if let task = antigravityLimitsTask {
-            await task.value
-            if !force { return }
+        guard antigravityLoadState != .notBootstrapped else { return }
+        guard antigravityUsage != nil
+            || !antigravityAccountsRegistry.accounts.isEmpty
+            || selectedAntigravityPlanAccountId != nil else { return }
+
+        let targetAccountId = effectiveAntigravityPlanAccountId
+        let targetKey = targetAccountId ?? Self.defaultAntigravityLimitsKey
+        let hasCachedReport = antigravityLimitsByAccount[targetKey] != nil
+
+        if !force && hasCachedReport {
+            if let task = antigravityLimitsTask {
+                await task.value
+                return
+            }
+            if let fetchedAt = antigravityLimitsFetchedAtByAccount[targetKey],
+               Date().timeIntervalSince(fetchedAt) < minAge {
+                return
+            }
         }
-        if !force, let fetchedAt = antigravityLimitsFetchedAt, Date().timeIntervalSince(fetchedAt) < minAge { return }
-        if let retryAfter = antigravityLimitsRetryAfter, Date() < retryAfter { return }
+        if hasCachedReport, let retryAfter = antigravityLimitsRetryAfter, Date() < retryAfter {
+            return
+        }
+
+        antigravityLimitsTask?.cancel()
+        antigravityLimitsGeneration &+= 1
+        let generation = antigravityLimitsGeneration
         let fetcher = antigravityLimitsFetcher
+        isAntigravityLimitsLoading = true
+
         let task = Task { [weak self] in
             do {
-                let report = try await fetcher()
-                guard let self, self.antigravityUsage != nil else { return }
-                self.antigravityLimits = report
+                let report = try await fetcher(targetAccountId)
+                guard let self,
+                      !Task.isCancelled,
+                      self.antigravityLimitsGeneration == generation,
+                      self.effectiveAntigravityPlanAccountId == targetAccountId,
+                      self.antigravityLoadState != .notBootstrapped else { return }
+                let now = Date()
+                self.antigravityLimitsByAccount[targetKey] = report
+                self.antigravityLimitsFetchedAtByAccount[targetKey] = now
+                if targetAccountId == nil, let resolvedId = report.accountId, !resolvedId.isEmpty {
+                    self.antigravityLimitsByAccount[resolvedId] = report
+                    self.antigravityLimitsFetchedAtByAccount[resolvedId] = now
+                }
                 self.antigravityLimitsRetryAfter = nil
             } catch is CancellationError {
                 return
             } catch {
                 // Keep the last good answer; an older CLI is not re-spawned
                 // on every reading.
-                guard let self else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.antigravityLimitsGeneration == generation else { return }
                 if case DataClientError.nonZeroExit = error {
                     self.antigravityLimitsRetryAfter = Date().addingTimeInterval(10 * 60)
                 }
             }
         }
         antigravityLimitsTask = task
-        antigravityLimitsFetchedAt = Date()
         await task.value
-        antigravityLimitsTask = nil
+        if antigravityLimitsGeneration == generation {
+            antigravityLimitsTask = nil
+            isAntigravityLimitsLoading = false
+        }
     }
 
     func disconnectAntigravity() {
         antigravityRefreshGen &+= 1
-        antigravityLimits = nil
+        antigravityLimitsGeneration &+= 1
+        antigravityLimitsTask?.cancel()
+        antigravityLimitsTask = nil
+        antigravityLimitsByAccount.removeAll()
+        antigravityLimitsFetchedAtByAccount.removeAll()
+        isAntigravityLimitsLoading = false
         antigravityUsage = nil
         antigravityError = nil
         antigravityLoadState = .notBootstrapped
@@ -2272,9 +2802,9 @@ final class AppStore {
         antigravityError = sanitized
         switch err {
         case .disconnected, .signedOut:
-            // No local server and no usable sign-in: the UI asks the user to
-            // sign in to Antigravity once. While signed in, quota keeps
-            // coming from Google with the app closed.
+            // Clear stale live usage so no account falsely displays as Active
+            // while signed out; historical accounts remain browsable via cache.
+            antigravityUsage = nil
             antigravityLoadState = .noCredentials
         case .network, .remote:
             // Unexpected discovery/probe failures back off automatically,

@@ -601,6 +601,12 @@ enum AntigravitySubscriptionService {
 
     static func refresh(deps: Deps = .live) async throws -> AntigravityUsage {
         do {
+            // Read Keychain's active account email up front (fast, prompt-free,
+            // network-free). If a lingering local language server (e.g. an older
+            // `agy acp` process from before an account switch) responds with a
+            // different email, skip it so we keep probing for a matching server
+            // or fall through to the remote Keychain fetch for the new account.
+            let expectedKeychainEmail = await deps.keychainEmail().flatMap(AntigravityAccountIdentity.cleanEmail)
             let candidates = try await discoverCandidates(deps: deps)
             if candidates.isEmpty { return try await remoteOrDisconnected(deps: deps) }
             let now = deps.now()
@@ -612,13 +618,13 @@ enum AntigravitySubscriptionService {
                 }
                 for port in ports {
                     guard let found = await probePort(deps: deps, port: port, csrf: candidate.csrf) else { continue }
-                    let windows = found.windows.sorted { $0.usedPercent > $1.usedPercent }
-                    let accountEmail: String?
-                    if let localEmail = found.email {
-                        accountEmail = localEmail
-                    } else {
-                        accountEmail = await deps.keychainEmail().flatMap(AntigravityAccountIdentity.cleanEmail)
+                    if let expectedKeychainEmail,
+                       let localEmail = found.email,
+                       localEmail.caseInsensitiveCompare(expectedKeychainEmail) != .orderedSame {
+                        continue
                     }
+                    let windows = found.windows.sorted { $0.usedPercent > $1.usedPercent }
+                    let accountEmail = found.email ?? expectedKeychainEmail
                     let accountId = accountEmail.map(AntigravityAccountIdentity.accountId(forEmail:))
                     let usage = AntigravityUsage(
                         details: windows,

@@ -983,3 +983,35 @@
 "Session numbers" = "会话数据";
 "Keep Antigravity session numbers live while Antigravity is working" = "Antigravity 工作时保持会话数据实时更新";
 "Checks your Antigravity quota every 2 minutes while the app, agy or the IDE is working and for 10 minutes after. Nothing runs while idle." = "应用、agy 或 IDE 工作期间及之后 10 分钟内，每 2 分钟检查一次 Antigravity 配额。空闲时不运行。";
+
+/* Antigravity multi-account */
+"Account" = "账号";
+"Accounts" = "账号";
+"Accounts (view only)" = "账号（仅查看）";
+"Active" = "当前";
+"Alias (optional)" = "别名（可选）";
+"All accounts" = "全部账号";
+"Antigravity account" = "Antigravity 账号";
+"Archive" = "归档";
+"Archived" = "已归档";
+"Cached" = "已缓存";
+"CodeBurn tracks observed Antigravity accounts locally so you can inspect past sessions and cached quota after switching sign-ins. Removing an account only clears CodeBurn's local cache; Antigravity is untouched." = "CodeBurn 会在本地记录观测到的 Antigravity 账号，方便你在切换登录后仍可查看历史会话和缓存配额。移除账号仅清理 CodeBurn 的本地缓存，不影响 Antigravity。";
+"Earlier" = "早期";
+"Earlier (before tracking)" = "早期（追踪前）";
+"Last seen %@" = "上次活跃 %@";
+"Loading sessions…" = "正在加载会话…";
+"No Antigravity accounts observed yet. Sign in to Antigravity and CodeBurn will record each account automatically." = "尚未观测到 Antigravity 账号。登录 Antigravity 后，CodeBurn 会自动记录每个账号。";
+"No quota snapshot cached for this account yet." = "该账号尚未缓存配额快照。";
+"Past" = "历史";
+"Quota bars aren't available for logs recorded before account tracking." = "账号追踪开启前记录的日志没有可用的配额条。";
+"Remove cached account?" = "移除已缓存的账号？";
+"Rename" = "重命名";
+"Save" = "保存";
+"Signed in" = "已登录";
+"Signed out of Antigravity" = "已退出 Antigravity";
+"This only removes %@ from CodeBurn's local cache. Your Antigravity sign-in and conversations are untouched." = "此操作仅从 CodeBurn 的本地缓存中移除 %@，不会影响你的 Antigravity 登录状态和对话。";
+"Viewing cached account" = "正在查看缓存账号";
+"Viewing cached account · Active: %@" = "正在查看缓存账号 · 当前：%@";
+"Viewing cached account — sign in to this account to warm" = "正在查看缓存账号 — 登录此账号后才能预热";
+"Viewing pre-tracking logs" = "正在查看追踪前日志";
+"Viewing pre-tracking logs · Active: %@" = "正在查看追踪前日志 · 当前：%@";
