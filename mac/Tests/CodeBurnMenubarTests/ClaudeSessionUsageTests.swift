@@ -470,6 +470,59 @@ final class ClaudeLimitsPresentationTests: XCTestCase {
         let carried = try ClaudeLimitsFixture.report(afterMidnight: "2026-10-13T21:00:00.000Z", spentUSD: 120)
         XCTAssertEqual(carried.sessions.last?.afterMidnight?.at, ClaudeLimitsReport.parseDate("2026-10-13T21:00:00Z"))
     }
+
+    func testWeekResetsKeepStraddlingSessionsWithNewWeekShareAboveDivider() throws {
+        // Fixture weeks[0] starts 2026-10-14T08:00:00Z; sessions are
+        // 11:00–16:00, 02:30–07:30, and Tue 17:20–22:20.
+        let base = try report()
+        let baseResets = ClaudeSessionsList.weekResets(in: base.sessions, weeks: base.weeks, generatedAt: base.generatedAt)
+        XCTAssertEqual(baseResets["2026-10-14T07:30:00.000Z"], ClaudeLimitsReport.parseDate("2026-10-14T08:00:00.000Z"))
+
+        // Replace the middle session with one that straddles 08:00 (06:00–11:00)
+        // and carries a share in weeks[0].sessions: it must stay above the
+        // divider, placing the divider above the older Tue 17:20–22:20 row.
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ClaudeLimitsFixture.json.utf8)) as? [String: Any])
+        var sessions = try XCTUnwrap(root["sessions"] as? [[String: Any]])
+        sessions[1]["id"] = "2026-10-14T11:00:00.000Z"
+        sessions[1]["start"] = "2026-10-14T06:00:00.000Z"
+        sessions[1]["end"] = "2026-10-14T11:00:00.000Z"
+        sessions[1]["weekSplit"] = ["thisWeek": 5, "lastWeek": 4, "resetAt": "2026-10-14T08:00:00.000Z"]
+        root["sessions"] = sessions
+        var weeks = try XCTUnwrap(root["weeks"] as? [[String: Any]])
+        var curSessions = try XCTUnwrap(weeks[0]["sessions"] as? [[String: Any]])
+        curSessions.insert([
+            "id": "2026-10-14T11:00:00.000Z",
+            "start": "2026-10-14T06:00:00.000Z",
+            "end": "2026-10-14T11:00:00.000Z",
+            "running": false,
+            "spentUSD": 13.8,
+            "weekPct": 5,
+            "weekQuality": "estimated",
+        ], at: 0)
+        weeks[0]["sessions"] = curSessions
+        root["weeks"] = weeks
+
+        let straddling = try ClaudeLimitsReport.decode(JSONSerialization.data(withJSONObject: root))
+        let resets = ClaudeSessionsList.weekResets(in: straddling.sessions, weeks: straddling.weeks, generatedAt: straddling.generatedAt)
+        XCTAssertNil(resets["2026-10-14T11:00:00.000Z"])
+        XCTAssertEqual(resets["2026-10-13T22:20:00.000Z"], ClaudeLimitsReport.parseDate("2026-10-14T08:00:00.000Z"))
+
+        // Older CLI fallback (no week.sessions) still keeps a weekSplit row above the divider.
+        weeks[0]["sessions"] = nil
+        root["weeks"] = weeks
+        let olderCLI = try ClaudeLimitsReport.decode(JSONSerialization.data(withJSONObject: root))
+        let fallbackResets = ClaudeSessionsList.weekResets(in: olderCLI.sessions, weeks: olderCLI.weeks, generatedAt: olderCLI.generatedAt)
+        XCTAssertNil(fallbackResets["2026-10-14T11:00:00.000Z"])
+        XCTAssertEqual(fallbackResets["2026-10-13T22:20:00.000Z"], ClaudeLimitsReport.parseDate("2026-10-14T08:00:00.000Z"))
+
+        // A straddling window with no post-reset share (no weekSplit and not in week.sessions)
+        // stays below the divider because its displayed weekPct belongs to last week.
+        sessions[1]["weekSplit"] = nil
+        root["sessions"] = sessions
+        let preResetOnly = try ClaudeLimitsReport.decode(JSONSerialization.data(withJSONObject: root))
+        let preResets = ClaudeSessionsList.weekResets(in: preResetOnly.sessions, weeks: preResetOnly.weeks, generatedAt: preResetOnly.generatedAt)
+        XCTAssertEqual(preResets["2026-10-14T11:00:00.000Z"], ClaudeLimitsReport.parseDate("2026-10-14T08:00:00.000Z"))
+    }
 }
 
 final class HourlyTimelineTests: XCTestCase {

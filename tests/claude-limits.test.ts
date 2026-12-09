@@ -126,6 +126,45 @@ describe('weeks', () => {
     expect(new Date(next.start).toISOString()).toBe('2026-09-30T08:00:00.000Z')
   })
 
+  it('uses the new week’s nominal start when stale old-week polls lingered briefly after a move', () => {
+    const readings = [
+      reading('2026-12-03T17:22:00Z', { week: [10, '2026-12-10T17:16:00Z'] }),
+      reading('2026-12-05T21:49:47Z', { week: [57.58, '2026-12-10T17:16:00Z'] }),
+      // Stale old-week snapshots served 2–4 min after the new week opened at 21:50:00Z.
+      reading('2026-12-05T21:51:46Z', { week: [57.58, '2026-12-10T17:16:00Z'] }),
+      reading('2026-12-05T21:53:46Z', { week: [57.58, '2026-12-10T17:16:00Z'] }),
+      reading('2026-12-05T21:55:46Z', { week: [0.07, '2026-12-12T21:50:00Z'] }),
+      // Later stale bounce back to the old window.
+      reading('2026-12-05T22:01:47Z', { week: [57.21, '2026-12-10T17:16:00Z'] }),
+      reading('2026-12-05T22:07:46Z', { week: [0.39, '2026-12-12T21:50:00Z'] }),
+    ]
+    const weeks = buildWeekWindows(readings, [], t('2026-12-06T12:00:00Z'), 4, 60_000)
+    const moved = weeks.find(w => w.key === t('2026-12-10T17:16:00Z'))!
+    const next = weeks.find(w => w.key === t('2026-12-12T21:50:00Z'))!
+    expect(new Date(moved.end).toISOString()).toBe('2026-12-05T21:50:00.000Z')
+    expect(moved.endReason).toBe('moved')
+    expect(new Date(next.start).toISOString()).toBe('2026-12-05T21:50:00.000Z')
+  })
+
+  it('falls back to the observation time when old-week readings ran well past nominal or none preceded it', () => {
+    // Schedule extended by 2 days mid-week: old-week readings ran 25 hours past nominal.
+    const extended = buildWeekWindows([
+      reading('2026-10-14T09:00:00Z', { week: [10, '2026-10-21T08:00:00Z'] }),
+      reading('2026-10-17T09:00:00Z', { week: [40, '2026-10-21T08:00:00Z'] }),
+      reading('2026-10-17T10:00:00Z', { week: [40, '2026-10-23T08:00:00Z'] }),
+    ], [], t('2026-10-18T00:00:00Z'))
+    const movedExtended = extended.find(w => w.key === t('2026-10-21T08:00:00Z'))!
+    expect(new Date(movedExtended.end).toISOString()).toBe('2026-10-17T10:00:00.000Z')
+
+    // Old week's only reading arrived after the new week's nominal start: keep it inside the old week.
+    const singleAfterNominal = buildWeekWindows([
+      reading('2026-12-05T21:52:00Z', { week: [50, '2026-12-10T17:16:00Z'] }),
+      reading('2026-12-05T21:55:00Z', { week: [1, '2026-12-12T21:50:00Z'] }),
+    ], [], t('2026-12-06T00:00:00Z'), 4, 60_000)
+    const movedSingle = singleAfterNominal.find(w => w.key === t('2026-12-10T17:16:00Z'))!
+    expect(new Date(movedSingle.end).toISOString()).toBe('2026-12-05T21:55:00.000Z')
+  })
+
   it('ends a week early when its percent drops before the reset', () => {
     const readings = [
       reading('2026-10-15T08:00:00Z', { week: [30, WEEK_RESET] }),
@@ -300,6 +339,104 @@ describe('week used per session', () => {
     expect(out.weeks[0]!.sessions.map(x => x.weekPct)).toEqual([6])
     expect(out.weeks[1]!.endReason).toBe('early_reset')
     expect(out.weeks[1]!.sessions.map(x => x.weekPct)).toEqual([5])
+  })
+
+  it('ignores stale older-week readings when bracketing sessions in the new week', () => {
+    const out = computeClaudeLimits(input({
+      now: '2026-12-06T06:00:00Z',
+      windowStepMs: 60_000,
+      readings: [
+        reading('2026-12-03T17:22:00Z', { week: [10, '2026-12-10T17:16:00Z'] }),
+        reading('2026-12-05T21:49:00Z', { week: [57, '2026-12-10T17:16:00Z'] }),
+        reading('2026-12-05T21:55:00Z', { five: [1, '2026-12-06T02:50:00Z'], week: [0.5, '2026-12-12T21:50:00Z'] }),
+        // Stale bounce from an older server right before a call at 22:05.
+        reading('2026-12-05T22:01:00Z', { week: [57, '2026-12-10T17:16:00Z'] }),
+        reading('2026-12-06T02:45:00Z', { five: [40, '2026-12-06T02:50:00Z'], week: [10.5, '2026-12-12T21:50:00Z'] }),
+      ],
+      calls: [
+        call('2026-12-05T22:05:00Z', 50),
+        call('2026-12-06T02:40:00Z', 50),
+      ],
+    }))
+    const s = out.sessions.find(x => x.id === '2026-12-06T02:50:00.000Z')!
+    expect(s.weekSplit).toBeUndefined()
+    expect(s.weekQuality).toBe('measured')
+    expect(s.weekPct).toBe(10)
+    expect(s.weekFrom).toBe(0.5)
+    expect(s.weekTo).toBe(10.5)
+  })
+
+  it('splits an unbracketed straddling session across both weeks using each week’s own ratio', () => {
+    // Old week ratio: 50% / $1000 = 0.05%/$. New week ratio: 20% / $200 = 0.10%/$.
+    // Session 06:00–11:00 straddles reset at 08:00 ($20 before, $100 after), and
+    // back-to-back calls across 11:00 leave afterOk = false.
+    const out = computeClaudeLimits(input({
+      now: '2026-10-14T14:00:00Z',
+      readings: [
+        reading('2026-10-13T12:00:00Z', { week: [49, PREV_WEEK_RESET] }),
+        reading('2026-10-14T05:50:00Z', { week: [49, PREV_WEEK_RESET] }),
+        reading('2026-10-14T07:55:00Z', { five: [10, '2026-10-14T11:00:00Z'], week: [50, PREV_WEEK_RESET] }),
+        reading('2026-10-14T10:50:00Z', { five: [50, '2026-10-14T11:00:00Z'], week: [9, WEEK_RESET] }),
+        // First reading after 10:59 call lands at 11:02, after the next session's 11:00:30 call.
+        reading('2026-10-14T11:02:00Z', { five: [5, '2026-10-14T16:00:00Z'], week: [11, WEEK_RESET] }),
+        reading('2026-10-14T13:30:00Z', { five: [40, '2026-10-14T16:00:00Z'], week: [20, WEEK_RESET] }),
+      ],
+      calls: [
+        call('2026-10-13T10:00:00Z', 980),
+        call('2026-10-14T06:30:00Z', 20),
+        call('2026-10-14T09:00:00Z', 80),
+        call('2026-10-14T10:59:00Z', 20),
+        call('2026-10-14T11:00:30Z', 100),
+      ],
+    }))
+    const straddling = out.sessions.find(x => x.id === '2026-10-14T11:00:00.000Z')!
+    expect(straddling.weekQuality).toBe('estimated')
+    // Post-reset $100 at new week's 20% / $200 = 10%, not old week's 5%.
+    expect(straddling.weekPct).toBe(10)
+    // Pre-reset half IS bracketed (05:50 -> 07:55 = 49% -> 50% = +1%).
+    expect(straddling.weekSplit).toEqual({ thisWeek: 10, lastWeek: 1, resetAt: PREV_WEEK_RESET })
+    expect(out.weeks[0]!.sessions.find(x => x.id === straddling.id)).toMatchObject({
+      weekPct: 10,
+      weekQuality: 'estimated',
+    })
+    expect(out.weeks[1]!.sessions.find(x => x.id === straddling.id)).toMatchObject({
+      weekPct: 1,
+      weekQuality: 'measured',
+    })
+  })
+
+  it('measures thisWeek of a straddling session when afterOk holds even if beforeOk does not', () => {
+    const out = computeClaudeLimits(input({
+      now: '2026-10-14T12:00:00Z',
+      readings: [
+        reading('2026-10-13T12:00:00Z', { week: [40, PREV_WEEK_RESET] }),
+        // No reading between 05:59 (prev session call) and 06:05 (straddling session's first call).
+        reading('2026-10-14T05:50:00Z', { five: [30, '2026-10-14T06:00:00Z'], week: [45, PREV_WEEK_RESET] }),
+        reading('2026-10-14T07:50:00Z', { five: [20, '2026-10-14T11:00:00Z'], week: [50, PREV_WEEK_RESET] }),
+        reading('2026-10-14T10:30:00Z', { five: [60, '2026-10-14T11:00:00Z'], week: [8, WEEK_RESET] }),
+      ],
+      calls: [
+        call('2026-10-13T10:00:00Z', 400),
+        call('2026-10-14T05:59:00Z', 60),
+        call('2026-10-14T06:05:00Z', 40),
+        call('2026-10-14T10:20:00Z', 80),
+      ],
+    }))
+    const straddling = out.sessions.find(x => x.id === '2026-10-14T11:00:00.000Z')!
+    expect(straddling.weekQuality).toBe('measured')
+    expect(straddling.weekPct).toBe(8)
+    expect(straddling.weekFrom).toBe(0)
+    expect(straddling.weekTo).toBe(8)
+    // Old week ratio: 50% / $500 = 0.1%/$, pre-reset $40 -> 4% estimated.
+    expect(straddling.weekSplit).toEqual({ thisWeek: 8, lastWeek: 4, resetAt: PREV_WEEK_RESET })
+    expect(out.weeks[0]!.sessions.find(x => x.id === straddling.id)).toMatchObject({
+      weekPct: 8,
+      weekQuality: 'measured',
+    })
+    expect(out.weeks[1]!.sessions.find(x => x.id === straddling.id)).toMatchObject({
+      weekPct: 4,
+      weekQuality: 'estimated',
+    })
   })
 })
 

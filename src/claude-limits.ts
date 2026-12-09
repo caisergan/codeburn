@@ -41,6 +41,11 @@ const EARLY_RESET_MIN_DROP = 15
 const EARLY_RESET_MAX_AFTER_PCT = 10
 const STALE_BLIP_REBOUND_MS = 15 * MINUTE_MS
 const STALE_BLIP_REBOUND_MARGIN = 5
+/// Grace when a moved weekly schedule's nominal start (`resetsAt - 7d`) falls
+/// slightly before the old week's last reading: cached local quota snapshots
+/// and Antigravity's 1-minute reset lead shift can keep reporting the old
+/// window for several minutes after the new week actually started.
+const MOVED_NOMINAL_SLACK_MS = 15 * MINUTE_MS
 
 export type LimitName = 'five_hour' | 'seven_day'
 export type Quality = 'exact' | 'measured' | 'lowerBound' | 'estimated' | 'unknown'
@@ -374,6 +379,7 @@ export function buildWeekWindows(readings: LimitReading[], events: LimitEvent[],
 
   const weeks: WeekWindow[] = []
   let peakPct: number | null = null
+  let firstAt = Number.POSITIVE_INFINITY
   let lastAt = Number.NEGATIVE_INFINITY
   for (let i = 0; i < obs.length; i++) {
     const o = obs[i]!
@@ -381,6 +387,7 @@ export function buildWeekWindows(readings: LimitReading[], events: LimitEvent[],
     if (!current) {
       weeks.push({ key: o.key, start: o.key - WEEK_MS, end: o.key, endReason: 'reset', startInferred: false })
       peakPct = o.pct
+      firstAt = o.at
       lastAt = o.at
       continue
     }
@@ -409,6 +416,7 @@ export function buildWeekWindows(readings: LimitReading[], events: LimitEvent[],
         current.endReason = 'early_reset'
         weeks.push({ key: o.key, start: o.at, end: o.key, endReason: 'reset', startInferred: false })
         peakPct = o.pct
+        firstAt = o.at
         lastAt = o.at
         continue
       }
@@ -420,9 +428,12 @@ export function buildWeekWindows(readings: LimitReading[], events: LimitEvent[],
     if (o.at < current.end) {
       // The schedule moved while the week was still running. The new week
       // began at its own nominal start when that falls after the old week's
-      // last reading; otherwise all that is known is this reading.
+      // last reading — or only slightly before it when stale readings from
+      // the old window lingered briefly after the reset; otherwise all that
+      // is known is this reading.
       const nominal = o.key - WEEK_MS
-      const cut = nominal > lastAt && nominal <= o.at && nominal > current.start ? nominal : o.at
+      const nominalAfterOld = nominal > lastAt || (firstAt < nominal && lastAt - nominal <= MOVED_NOMINAL_SLACK_MS)
+      const cut = nominalAfterOld && nominal <= o.at && nominal > current.start ? nominal : o.at
       current.end = cut
       current.endReason = 'moved'
       weeks.push({ key: o.key, start: cut, end: o.key, endReason: 'reset', startInferred: false })
@@ -445,6 +456,7 @@ export function buildWeekWindows(readings: LimitReading[], events: LimitEvent[],
       weeks.push({ key: o.key, start: Math.max(o.key - WEEK_MS, current.end), end: o.key, endReason: 'reset', startInferred: false })
     }
     peakPct = o.pct
+    firstAt = o.at
     lastAt = o.at
   }
 
@@ -640,6 +652,8 @@ type SessionCalc = {
   /// Whether this session's week share came from two bracketing readings.
   weekBracketed: boolean
   firstCallAt: number | null
+  /// Quality of `weekSplit.lastWeek` when it differs from `out.weekQuality`.
+  splitLastWeekQuality?: Quality
 }
 
 /// What the per-window numbers need to know about paired devices.
@@ -677,6 +691,10 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
   const sevenDay: SevenDayObs[] = readings
     .filter(r => r.sevenDay)
     .map(r => ({ at: r.at, pct: r.sevenDay!.pct, key: windowKey(r.sevenDay!.resetsAt, step) }))
+    .filter(o => {
+      const w = weekAt(weeks, o.at)
+      return w === undefined || w.key === o.key
+    })
   const callTimes = calls.map(c => c.at)
   const gaps = buildGaps(input.failures, readings)
   const readingsByFiveHourKey = new Map<number, LimitReading[]>()
@@ -739,15 +757,16 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
     let weekPct: number | null = null
     let weekQuality: Quality = 'unknown'
     let weekSplit: SessionOut['weekSplit']
+    let splitLastWeekQuality: Quality | undefined
     let weekFrom: number | undefined
     let weekTo: number | undefined
     let weekBracketed = false
     if (spend.first !== null && spend.last !== null) {
       const before = lastReadingAtOrBefore(sevenDay, spend.first)
       const after = firstReadingAtOrAfter(sevenDay, spend.last)
-      const beforeOk = before && (prevCallBefore === null || before.at >= prevCallBefore)
-      const afterOk = after && (nextCallAfter === null || after.at <= nextCallAfter)
-      if (beforeOk && afterOk) {
+      const beforeOk = Boolean(before && (prevCallBefore === null || before.at >= prevCallBefore))
+      const afterOk = Boolean(after && (nextCallAfter === null || after.at <= nextCallAfter))
+      if (beforeOk && afterOk && before && after) {
         const resetAt = weekBoundaryBetween(weeks, before.at, after.at)
         if (before.key === after.key && resetAt === null) {
           weekPct = Math.max(0, after.pct - before.pct)
@@ -767,15 +786,57 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
             : null
           weekPct = thisWeek
           weekQuality = 'measured'
+          splitLastWeekQuality = lastWeek === null ? 'unknown' : 'measured'
           weekFrom = 0
           weekTo = after.pct
           weekSplit = { thisWeek, lastWeek, resetAt: iso(cutoff) }
         }
       } else {
-        const ratio = ratioForWeek(week)
-        if (ratio !== null) {
-          weekPct = spend.spentUSD * ratio
-          weekQuality = 'estimated'
+        const resetAt = lastWeekBoundaryBetween(weeks, spend.first, spend.last)
+        const newWeek = resetAt === null ? undefined : weekAt(weeks, resetAt)
+        if (resetAt !== null && newWeek) {
+          // A session that straddles a week reset without readings bracketing
+          // both ends still belongs to both weeks: measure whichever half is
+          // bracketed, and estimate the other from its own week's ratio.
+          const spendBefore = spendIn(calls, window.start, resetAt)
+          const spendAfter = spendIn(calls, resetAt, window.end)
+          let thisWeek: number | null = null
+          if (afterOk && after && after.key === newWeek.key && after.at >= resetAt) {
+            thisWeek = after.pct
+            weekQuality = 'measured'
+            weekFrom = 0
+            weekTo = after.pct
+          } else {
+            const newRatio = ratioForWeek(newWeek)
+            if (newRatio !== null) {
+              thisWeek = round1(spendAfter.spentUSD * newRatio)
+              weekQuality = 'estimated'
+            }
+          }
+          let lastWeek: number | null = null
+          const oldLast = beforeOk && before && week && before.key === week.key
+            ? lastReadingAtOrBefore(sevenDay.filter(o => o.key === before.key && o.at < resetAt), resetAt)
+            : undefined
+          if (beforeOk && before && oldLast && (spendBefore.last === null || oldLast.at >= spendBefore.last)) {
+            lastWeek = Math.max(0, oldLast.pct - before.pct)
+            splitLastWeekQuality = 'measured'
+          } else {
+            const oldRatio = ratioForWeek(week)
+            if (oldRatio !== null) {
+              lastWeek = round1(spendBefore.spentUSD * oldRatio)
+              splitLastWeekQuality = 'estimated'
+            }
+          }
+          weekPct = thisWeek
+          if (thisWeek !== null || lastWeek !== null) {
+            weekSplit = { thisWeek, lastWeek, resetAt: iso(resetAt) }
+          }
+        } else {
+          const ratio = ratioForWeek(week)
+          if (ratio !== null) {
+            weekPct = spend.spentUSD * ratio
+            weekQuality = 'estimated'
+          }
         }
       }
     }
@@ -851,7 +912,7 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
     const gap = gapFor(gaps, window, sessionReadings.length > 0, fiveHourQuality, weekQuality)
     if (gap) out.gap = gap
     const plan = planAt(readings, window.end)
-    calcs.push({ out, window, plan, weekBracketed, firstCallAt: spend.first })
+    calcs.push({ out, window, plan, weekBracketed, firstCallAt: spend.first, ...(splitLastWeekQuality ? { splitLastWeekQuality } : {}) })
   }
 
   // The rate: week points per 5-hour point over recent, well-measured
@@ -898,11 +959,15 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
       if (c.window.end <= w.start || c.window.start >= w.end) return []
       const split = c.out.weekSplit
       let pct: number | null
+      let quality: Quality
       if (split) {
-        pct = w.start >= Date.parse(split.resetAt) ? split.thisWeek : split.lastWeek
+        const afterReset = w.start >= Date.parse(split.resetAt)
+        pct = afterReset ? split.thisWeek : split.lastWeek
+        quality = pct === null ? 'unknown' : (afterReset ? c.out.weekQuality : (c.splitLastWeekQuality ?? c.out.weekQuality))
       } else {
         if (weekAt(weeks, c.firstCallAt ?? c.window.start) !== w) return []
         pct = c.out.weekPct
+        quality = pct === null ? 'unknown' : c.out.weekQuality
       }
       return [{
         id: c.out.id,
@@ -911,7 +976,7 @@ export function computeClaudeLimits(input: LimitsInput): LimitsOutput {
         running: c.out.running,
         spentUSD: c.out.spentUSD,
         weekPct: pct,
-        weekQuality: pct === null ? 'unknown' : c.out.weekQuality,
+        weekQuality: quality,
       }]
     })
   })
@@ -1230,6 +1295,12 @@ function prevBefore(sorted: number[], at: number): number | null {
 function weekBoundaryBetween(weeks: WeekWindow[], from: number, to: number): number | null {
   for (const w of weeks) if (w.end > from && w.end <= to) return w.end
   return null
+}
+
+function lastWeekBoundaryBetween(weeks: WeekWindow[], from: number, to: number): number | null {
+  let found: number | null = null
+  for (const w of weeks) if (w.end > from && w.end <= to) found = w.end
+  return found
 }
 
 /// The first local midnight after `ms`, in the process's time zone (which
