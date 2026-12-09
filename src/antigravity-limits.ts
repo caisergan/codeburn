@@ -437,12 +437,22 @@ export function computeAntigravityLimits(input: AntigravityLimitsInput): Antigra
   const legacyReadings = readingsByAccount.get(ANTIGRAVITY_LEGACY_ACCOUNT_ID) ?? []
   const legacyCalls = callsByAccount.get(ANTIGRAVITY_LEGACY_ACCOUNT_ID) ?? []
   if (legacyReadings.length > 0 || legacyCalls.length > 0) {
-    const legacyPlan = [...legacyReadings].reverse().find(r => r.plan)?.plan ?? null
-    const legacyTimes = [
-      ...legacyReadings.map(r => r.at),
-      ...legacyCalls.map(c => c.at),
-    ].filter(Number.isFinite)
-    const legacyLastSeenAt = legacyTimes.length > 0 ? new Date(Math.max(...legacyTimes)).toISOString() : null
+    let legacyPlan: string | null = null
+    for (let i = legacyReadings.length - 1; i >= 0; i--) {
+      const plan = legacyReadings[i]!.plan
+      if (plan) {
+        legacyPlan = plan
+        break
+      }
+    }
+    let maxLegacyMs = -Infinity
+    for (const r of legacyReadings) {
+      if (Number.isFinite(r.at) && r.at > maxLegacyMs) maxLegacyMs = r.at
+    }
+    for (const c of legacyCalls) {
+      if (Number.isFinite(c.at) && c.at > maxLegacyMs) maxLegacyMs = c.at
+    }
+    const legacyLastSeenAt = Number.isFinite(maxLegacyMs) ? new Date(maxLegacyMs).toISOString() : null
     accounts.push({
       id: ANTIGRAVITY_LEGACY_ACCOUNT_ID,
       label: 'Legacy',

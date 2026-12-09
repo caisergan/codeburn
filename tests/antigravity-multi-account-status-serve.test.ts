@@ -256,6 +256,18 @@ describe('Antigravity multi-account status, limits, and serve integration', () =
       expect(badCombined.status).toBe(1)
       expect(badCombined.stderr).toContain('--antigravity-account')
 
+      const badJsonFormat = runCli([
+        'status', '--format', 'json', '--antigravity-account', ALICE_ID,
+      ], home)
+      expect(badJsonFormat.status).toBe(1)
+      expect(badJsonFormat.stderr).toContain('--antigravity-account requires --format menubar-json')
+
+      const badTerminalFormat = runCli([
+        'status', '--format', 'terminal', '--antigravity-account', ALICE_ID,
+      ], home)
+      expect(badTerminalFormat.status).toBe(1)
+      expect(badTerminalFormat.stderr).toContain('--antigravity-account requires --format menubar-json')
+
       // 7. Limits CLI supports --account for JSON & table output and rejects --provider claude --account.
       const limitsJson = runCli([
         'limits', '--provider', 'antigravity', '--account', ALICE_ID, '--format', 'json',

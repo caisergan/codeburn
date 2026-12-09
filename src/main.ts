@@ -1209,7 +1209,7 @@ program
   .option('--no-optimize', 'Skip optimize findings (menubar-json only, faster)')
   .option('--no-timeline', 'Skip the granular timeline (menubar-json only, faster)')
   .addOption(new Option('--claude-config-source <id>').hideHelp())
-  .option('--antigravity-account <id>', 'Filter Antigravity usage to a single tracked account id (or "legacy")')
+  .option('--antigravity-account <id>', 'Filter Antigravity usage to a single tracked account id or "legacy" (menubar-json only)')
   .action(async (opts) => {
     assertFormat(opts.format, ['terminal', 'menubar-json', 'json'], 'status')
     assertScope(opts.scope, ['local', 'combined'], 'status')
@@ -1239,6 +1239,10 @@ program
     // config's Claude data).
     if (opts.claudeConfigSource && opts.provider !== 'all' && opts.provider !== 'claude') {
       process.stderr.write(`error: --claude-config-source cannot be combined with --provider ${opts.provider} (a Claude config scopes Claude usage only)\n`)
+      process.exit(1)
+    }
+    if (opts.antigravityAccount && opts.format !== 'menubar-json') {
+      process.stderr.write('error: --antigravity-account requires --format menubar-json\n')
       process.exit(1)
     }
     if (opts.scope === 'combined' && opts.antigravityAccount) {

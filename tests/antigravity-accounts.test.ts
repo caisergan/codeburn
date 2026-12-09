@@ -15,6 +15,7 @@ import {
   parseAntigravityTimelineLine,
   readAntigravityAccounts,
   readAntigravityTimeline,
+  resolveAntigravityAccountRoster,
   type AntigravityAccountsFile,
   type AntigravityTimelineEntry,
 } from '../src/antigravity-accounts.js'
@@ -136,6 +137,24 @@ describe('registry and timeline file readers', () => {
       expect(read.activeAccountId).toBe(ALICE_ID)
       expect(Object.keys(read.accounts)).toEqual([ALICE_ID])
       expect(read.accounts[ALICE_ID]).toEqual(payload.accounts[ALICE_ID])
+      expect(read.removedAccountIds).toBeUndefined()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('parses optional removedAccountIds, normalizing, deduplicating, and dropping legacy/invalid entries', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'codeburn-ag-accounts-removed-'))
+    try {
+      const rawPayload = {
+        version: 1,
+        activeAccountId: ALICE_ID,
+        accounts: {},
+        removedAccountIds: [`  ${BOB_ID}  `, 'legacy', '', 42, BOB_ID, CAROL_ID],
+      }
+      await writeFile(join(dir, ANTIGRAVITY_ACCOUNTS_FILE), JSON.stringify(rawPayload), 'utf-8')
+      const read = await readAntigravityAccounts(dir)
+      expect(read.removedAccountIds).toEqual([BOB_ID, CAROL_ID])
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -317,5 +336,188 @@ describe('buildAntigravityAttributionIndex', () => {
     expect(attributeCall({ at: t('2026-12-05T10:02:00Z'), cascadeId: 'cascade-shared' })).toBe(ALICE_ID)
     expect(attributeCall({ at: t('2026-12-05T10:05:00Z'), cascadeId: 'cascade-shared' })).toBe(BOB_ID)
     expect(attributeCall({ at: t('2026-12-05T10:08:00Z'), cascadeId: 'cascade-shared' })).toBe(BOB_ID)
+  })
+
+  it('rejects stale expired resetsAt and bogus epoch-0 resetsAt for Rule 2 anchors', () => {
+    const expiredReading = makeReading('2026-12-05T10:00:00Z', BOB_ID, {
+      pct: 25,
+      resetsAt: '2026-12-01T10:00:00Z', // 4 days earlier!
+    })
+    const epochZeroReading: AntigravityReading = {
+      at: t('2026-12-05T10:00:00Z'),
+      plan: 'Google AI Pro',
+      account: BOB_ID,
+      groups: [
+        {
+          id: 'gemini',
+          name: 'Gemini Models',
+          models: ['Gemini 3.5 Flash'],
+          fiveHour: { pct: 10, resetsAt: 0 },
+        },
+      ],
+    }
+
+    const expiredIndex = buildAntigravityAttributionIndex({ timeline: [], readings: [expiredReading] })
+    // Prior/legacy calls days before the reading must NOT be stolen by an expired resetsAt.
+    expect(expiredIndex.attributeCall({ at: t('2026-12-02T12:00:00Z') })).toBe(ANTIGRAVITY_LEGACY_ACCOUNT_ID)
+    expect(expiredIndex.attributeCall({ at: t('2026-12-05T09:55:00Z') })).toBe(ANTIGRAVITY_LEGACY_ACCOUNT_ID)
+    expect(expiredIndex.attributeCall({ at: t('2026-12-05T10:00:00Z') })).toBe(BOB_ID)
+
+    const epochZeroIndex = buildAntigravityAttributionIndex({ timeline: [], readings: [epochZeroReading] })
+    // Bogus resetsAt=0 must NOT anchor back to 1969.
+    expect(epochZeroIndex.earliestAt).toBe(t('2026-12-05T10:00:00Z'))
+    expect(epochZeroIndex.attributeCall({ at: t('1970-01-01T00:00:00Z') })).toBe(ANTIGRAVITY_LEGACY_ACCOUNT_ID)
+    expect(epochZeroIndex.attributeCall({ at: t('2026-12-05T09:59:00Z') })).toBe(ANTIGRAVITY_LEGACY_ACCOUNT_ID)
+    expect(epochZeroIndex.attributeCall({ at: t('2026-12-05T10:00:00Z') })).toBe(BOB_ID)
+  })
+
+  it('caps Rule 2 backward rewind to 15 minutes so a 5h window opened earlier on another device cannot steal prior account calls', () => {
+    // Alice was active at 09:00 and made a local call at 09:30.
+    // User switches to Bob at 10:00, whose 5h window had already opened 50 minutes earlier
+    // on another device at 09:10 (resetsAt = 14:10 -> windowStart = 09:09).
+    const staleOtherDevice = buildAntigravityAttributionIndex({
+      timeline: [{ at: '2026-12-05T09:00:00Z', account: ALICE_ID }],
+      readings: [
+        makeReading('2026-12-05T10:02:00Z', BOB_ID, { pct: 30, resetsAt: '2026-12-05T14:10:00Z' }),
+      ],
+    })
+    // Alice's 09:30 call MUST remain Alice (not stolen by Bob's 50-minute-old window)!
+    expect(staleOtherDevice.attributeCall({ at: t('2026-12-05T09:30:00Z') })).toBe(ALICE_ID)
+    expect(staleOtherDevice.attributeCall({ at: t('2026-12-05T09:55:00Z') })).toBe(ALICE_ID)
+    expect(staleOtherDevice.attributeCall({ at: t('2026-12-05T10:02:00Z') })).toBe(BOB_ID)
+
+    // Contrast: a freshly opened window (reading 10 minutes after window start) STILL attributes
+    // the opening call accurately to Bob!
+    const freshWindow = buildAntigravityAttributionIndex({
+      timeline: [{ at: '2026-12-05T09:00:00Z', account: ALICE_ID }],
+      readings: [
+        makeReading('2026-12-05T10:10:00Z', BOB_ID, { pct: 5, resetsAt: '2026-12-05T15:00:00Z' }),
+      ],
+    })
+    expect(freshWindow.attributeCall({ at: t('2026-12-05T09:30:00Z') })).toBe(ALICE_ID)
+    expect(freshWindow.attributeCall({ at: t('2026-12-05T10:00:10Z') })).toBe(BOB_ID)
+    expect(freshWindow.attributeCall({ at: t('2026-12-05T10:12:00Z') })).toBe(BOB_ID)
+  })
+
+  it('does not let single-account cascadeId grace override another account Rule 2 window-open anchor', () => {
+    // Account A logs cascadeId = 'chat-resumed' at 10:00.
+    // User switches to Account B and resumes 'chat-resumed' at 10:02:00, opening B's 5h window
+    // (resetsAt = 15:02:02 -> anchor at 10:01:02). B's reading arrives at 10:04 without cascadeId.
+    const { attributeCall } = buildAntigravityAttributionIndex({
+      timeline: [
+        { at: '2026-12-05T10:00:00Z', account: ALICE_ID, source: 'activity', cascadeId: 'chat-resumed' },
+      ],
+      readings: [
+        makeReading('2026-12-05T10:04:00Z', BOB_ID, { pct: 4, resetsAt: '2026-12-05T15:02:02Z' }),
+      ],
+    })
+
+    // Alice owns 10:00:00, Bob owns the resumed call at 10:02:00 via Rule 2 anchor!
+    expect(attributeCall({ at: t('2026-12-05T10:00:00Z'), cascadeId: 'chat-resumed' })).toBe(ALICE_ID)
+    expect(attributeCall({ at: t('2026-12-05T10:02:00Z'), cascadeId: 'chat-resumed' })).toBe(BOB_ID)
+  })
+
+  it('blocks backward cascadeId grace when another account has repeated observations or a Rule 2 anchor inside the window', () => {
+    // Alice observed at 09:50 AND 09:56 (09:56 collapses out of `transitions` but remains in `byTimestamp`).
+    // Bob observed with cascade-b at 10:00. Call at 09:55 must NOT get Bob's backward grace.
+    const { attributeCall } = buildAntigravityAttributionIndex({
+      timeline: [
+        { at: '2026-12-05T09:50:00Z', account: ALICE_ID, source: 'local' },
+        { at: '2026-12-05T09:56:00Z', account: ALICE_ID, source: 'local' },
+        { at: '2026-12-05T10:00:00Z', account: BOB_ID, source: 'activity', cascadeId: 'cascade-b' },
+      ],
+    })
+    expect(attributeCall({ at: t('2026-12-05T09:55:00Z'), cascadeId: 'cascade-b' })).toBe(ALICE_ID)
+    expect(attributeCall({ at: t('2026-12-05T09:57:00Z'), cascadeId: 'cascade-b' })).toBe(BOB_ID)
+  })
+})
+
+describe('resolveAntigravityAccountRoster', () => {
+  const emptyFile: AntigravityAccountsFile = { version: 1, activeAccountId: null, accounts: {} }
+
+  it('picks whichever of timeline vs tagged readings is actually newer when activeAccountId is null', () => {
+    // Timeline (12:00, Bob) is newer than tagged reading (10:00, Alice) -> Bob must win!
+    const timelineNewer = resolveAntigravityAccountRoster({
+      accountsFile: emptyFile,
+      readings: [makeReading('2026-12-05T10:00:00Z', ALICE_ID)],
+      timeline: [{ at: '2026-12-05T12:00:00Z', account: BOB_ID }],
+    })
+    expect(timelineNewer.activeAccountId).toBe(BOB_ID)
+    expect(timelineNewer.accounts.map(a => a.id)).toEqual([BOB_ID, ALICE_ID])
+    expect(timelineNewer.accounts[0]?.active).toBe(true)
+
+    // Tagged reading (14:00, Alice) is newer than timeline (12:00, Bob) -> Alice must win!
+    const readingNewer = resolveAntigravityAccountRoster({
+      accountsFile: emptyFile,
+      readings: [makeReading('2026-12-05T14:00:00Z', ALICE_ID)],
+      timeline: [{ at: '2026-12-05T12:00:00Z', account: BOB_ID }],
+    })
+    expect(readingNewer.activeAccountId).toBe(ALICE_ID)
+    expect(readingNewer.accounts.map(a => a.id)).toEqual([ALICE_ID, BOB_ID])
+    expect(readingNewer.accounts[0]?.active).toBe(true)
+  })
+
+  it('excludes removedAccountIds from the roster without resurrecting them from timeline/readings, unless re-registered or active', () => {
+    const timeline: AntigravityTimelineEntry[] = [
+      { at: '2026-12-05T10:00:00Z', account: ALICE_ID },
+      { at: '2026-12-05T11:00:00Z', account: BOB_ID },
+      { at: '2026-12-05T12:00:00Z', account: CAROL_ID },
+    ]
+    const readings = [
+      makeReading('2026-12-05T10:05:00Z', ALICE_ID),
+      makeReading('2026-12-05T11:05:00Z', BOB_ID),
+      makeReading('2026-12-05T12:05:00Z', CAROL_ID),
+    ]
+
+    // Bob and Carol are removed; only Alice remains in accountsFile.
+    const removedRoster = resolveAntigravityAccountRoster({
+      accountsFile: {
+        version: 1,
+        activeAccountId: null,
+        accounts: {
+          [ALICE_ID]: {
+            id: ALICE_ID,
+            email: 'alice@example.com',
+            firstSeenAt: '2026-12-05T10:00:00Z',
+            lastSeenAt: '2026-12-05T10:05:00Z',
+          },
+        },
+        removedAccountIds: [BOB_ID, CAROL_ID],
+      },
+      timeline,
+      readings,
+    })
+    expect(removedRoster.accounts.map(a => a.id)).toEqual([ALICE_ID])
+    expect(removedRoster.knownIds.has(BOB_ID)).toBe(false)
+    expect(removedRoster.knownIds.has(CAROL_ID)).toBe(false)
+    // Even though Carol had the newest reading/timeline, Carol is removed -> fallback selects Alice.
+    expect(removedRoster.activeAccountId).toBe(ALICE_ID)
+
+    // Attribution index MUST still keep Bob & Carol's timeline intervals intact so Alice doesn't absorb their calls.
+    const { attributeCall } = buildAntigravityAttributionIndex({ timeline, readings })
+    expect(attributeCall({ at: t('2026-12-05T10:30:00Z') })).toBe(ALICE_ID)
+    expect(attributeCall({ at: t('2026-12-05T11:30:00Z') })).toBe(BOB_ID)
+    expect(attributeCall({ at: t('2026-12-05T12:30:00Z') })).toBe(CAROL_ID)
+
+    // If Bob is later re-registered in accountsFile.accounts or becomes activeAccountId, it is NOT excluded.
+    const readdedRoster = resolveAntigravityAccountRoster({
+      accountsFile: {
+        version: 1,
+        activeAccountId: CAROL_ID,
+        accounts: {
+          [BOB_ID]: {
+            id: BOB_ID,
+            email: 'bob@example.com',
+            firstSeenAt: '2026-12-05T11:00:00Z',
+            lastSeenAt: '2026-12-05T11:05:00Z',
+          },
+        },
+        removedAccountIds: [BOB_ID, CAROL_ID],
+      },
+      timeline,
+      readings,
+    })
+    expect(readdedRoster.activeAccountId).toBe(CAROL_ID)
+    expect(readdedRoster.accounts.map(a => a.id)).toEqual([CAROL_ID, BOB_ID, ALICE_ID])
   })
 })

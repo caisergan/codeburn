@@ -21,6 +21,7 @@ export const ANTIGRAVITY_LEGACY_ACCOUNT_ID = 'legacy'
 const ANTIGRAVITY_READINGS_FILE = 'antigravity-limit-readings.jsonl'
 const ACCOUNT_ID_SALT = 'codeburn-antigravity-account|'
 const CASCADE_GRACE_MS = 10 * MINUTE_MS
+const WINDOW_OPEN_ANCHOR_MAX_AGE_MS = 15 * MINUTE_MS
 const IDLE_PCT = 0.5
 const IDLE_SLIDE_SLACK_MS = 3 * MINUTE_MS
 const FINGERPRINT_HASH_MAX_BYTES = 256 * 1024
@@ -66,6 +67,7 @@ export type AntigravityAccountsFile = {
   version: 1
   activeAccountId: string | null
   accounts: Record<string, AntigravityAccountRecord>
+  removedAccountIds?: string[]
 }
 
 export type AntigravityTimelineEntry = {
@@ -259,10 +261,25 @@ export async function readAntigravityAccounts(
   const rawActive = typeof parsed['activeAccountId'] === 'string' ? parsed['activeAccountId'].trim() : ''
   const activeAccountId = rawActive && rawActive !== ANTIGRAVITY_LEGACY_ACCOUNT_ID ? rawActive : null
 
+  let removedAccountIds: string[] | undefined
+  if (Array.isArray(parsed['removedAccountIds'])) {
+    const seen = new Set<string>()
+    const cleaned: string[] = []
+    for (const rawId of parsed['removedAccountIds']) {
+      if (typeof rawId !== 'string') continue
+      const id = validAccountId(rawId)
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      cleaned.push(id)
+    }
+    removedAccountIds = cleaned
+  }
+
   return {
     version: 1,
     activeAccountId,
     accounts,
+    ...(removedAccountIds !== undefined ? { removedAccountIds } : {}),
   }
 }
 
@@ -331,7 +348,7 @@ export function hasTrackedAntigravityAccounts(
 
 type Observation = { at: number; account: string }
 type TransitionEvent = { at: number; account: string; kind: 0 | 1 } // 0 = anchor, 1 = observed
-type CascadeTrack = { accounts: Set<string>; obsTimes: number[]; firstAt: number; lastAt: number }
+type CascadeTrack = { accounts: Set<string>; obsTimes: number[] }
 
 function isIdleFiveHour(pct: number, resetsAt: number, readingAt: number): boolean {
   return pct < IDLE_PCT && resetsAt - readingAt >= FIVE_HOURS_MS - IDLE_SLIDE_SLACK_MS
@@ -358,13 +375,11 @@ export function buildAntigravityAttributionIndex(input: {
       if (cid) {
         let track = cascades.get(cid)
         if (!track) {
-          track = { accounts: new Set(), obsTimes: [], firstAt: at, lastAt: at }
+          track = { accounts: new Set(), obsTimes: [] }
           cascades.set(cid, track)
         }
         track.accounts.add(account)
         track.obsTimes.push(at)
-        if (at < track.firstAt) track.firstAt = at
-        if (at > track.lastAt) track.lastAt = at
       }
     }
   }
@@ -398,23 +413,7 @@ export function buildAntigravityAttributionIndex(input: {
     return -Infinity
   }
 
-  // Whether any account OTHER than `account` was observed in `[startAt, endAt]`.
-  const otherAccountObservedIn = (startAt: number, endAt: number, account: string): boolean => {
-    if (startAt > endAt || baseObs.length === 0) return false
-    let lo = 0
-    let hi = baseObs.length
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1
-      if (baseObs[mid]!.at < startAt) lo = mid + 1
-      else hi = mid
-    }
-    for (let i = lo; i < baseObs.length && baseObs[i]!.at <= endAt; i++) {
-      if (baseObs[i]!.account !== account) return true
-    }
-    return false
-  }
-
-  // Rule 2: window-open anchors for fresh 5h windows.
+  // Rule 2: window-open anchors for live, freshly opened 5h windows.
   const anchors: TransitionEvent[] = []
   const seenAnchors = new Set<string>()
   for (const r of taggedReadings) {
@@ -423,9 +422,14 @@ export function buildAntigravityAttributionIndex(input: {
     for (const g of r.groups) {
       const fh = g.fiveHour
       if (!fh || !Number.isFinite(fh.resetsAt) || !Number.isFinite(fh.pct)) continue
+      if (fh.resetsAt <= 0 || fh.resetsAt <= r.at || fh.resetsAt > r.at + FIVE_HOURS_MS + IDLE_SLIDE_SLACK_MS) continue
       if (isIdleFiveHour(fh.pct, fh.resetsAt, r.at)) continue
       const windowStart = fh.resetsAt - FIVE_HOURS_MS - MINUTE_MS
-      if (windowStart < r.at && windowStart > latestOther) {
+      if (
+        windowStart < r.at
+        && r.at - windowStart <= WINDOW_OPEN_ANCHOR_MAX_AGE_MS
+        && windowStart > latestOther
+      ) {
         const key = `${windowStart}|${account}`
         if (!seenAnchors.has(key)) {
           seenAnchors.add(key)
@@ -461,39 +465,53 @@ export function buildAntigravityAttributionIndex(input: {
     }
   }
 
+  // Whether any account OTHER than `account` appears in `byTimestamp`
+  // (including Rule 2 window-open anchors) within `[startAt, endAt]`.
+  const otherAccountObservedIn = (startAt: number, endAt: number, account: string): boolean => {
+    if (startAt > endAt || byTimestamp.length === 0) return false
+    let lo = 0
+    let hi = byTimestamp.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (byTimestamp[mid]!.at < startAt) lo = mid + 1
+      else hi = mid
+    }
+    for (let i = lo; i < byTimestamp.length && byTimestamp[i]!.at <= endAt; i++) {
+      if (byTimestamp[i]!.account !== account) return true
+    }
+    return false
+  }
+
   const earliestAt = transitions.length > 0 ? transitions[0]!.at : null
 
   const attributeCall = (call: { at: number; cascadeId?: string }): string => {
     const { at, cascadeId } = call
     if (!Number.isFinite(at)) return ANTIGRAVITY_LEGACY_ACCOUNT_ID
 
-    // Rule 3: cascade-level single-account grace.
+    // Rule 3: cascade-level single-account backward grace (up to 10 min before
+    // the next observation of this cascade, when no other account observation
+    // or Rule 2 window-open anchor intervenes). Forward attribution is handled
+    // by Rule 4 on `transitions` so Rule 2 anchors are never overridden.
     if (cascadeId) {
       const track = cascades.get(cascadeId.trim())
       if (track && track.accounts.size === 1) {
         const [onlyAccount] = track.accounts
-        if (onlyAccount && at >= track.firstAt - CASCADE_GRACE_MS && at <= track.lastAt + CASCADE_GRACE_MS) {
-          if (at <= track.firstAt) {
-            if (!otherAccountObservedIn(at, track.firstAt, onlyAccount)) return onlyAccount
-          } else if (at >= track.lastAt) {
-            if (!otherAccountObservedIn(track.lastAt, at, onlyAccount)) return onlyAccount
-          } else {
-            // Inside [firstAt, lastAt]: find nearest surrounding cascade observation.
-            let lo = 0
-            let hi = track.obsTimes.length
-            while (lo < hi) {
-              const mid = (lo + hi) >>> 1
-              if (track.obsTimes[mid]! < at) lo = mid + 1
-              else hi = mid
-            }
-            const nextObs = track.obsTimes[lo]
-            const prevObs = lo > 0 ? track.obsTimes[lo - 1] : undefined
-            if (nextObs !== undefined && nextObs - at <= CASCADE_GRACE_MS && !otherAccountObservedIn(at, nextObs, onlyAccount)) {
-              return onlyAccount
-            }
-            if (prevObs !== undefined && at - prevObs <= CASCADE_GRACE_MS && !otherAccountObservedIn(prevObs, at, onlyAccount)) {
-              return onlyAccount
-            }
+        if (onlyAccount) {
+          let lo = 0
+          let hi = track.obsTimes.length
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1
+            if (track.obsTimes[mid]! < at) lo = mid + 1
+            else hi = mid
+          }
+          const nextObs = track.obsTimes[lo]
+          if (
+            nextObs !== undefined
+            && at < nextObs
+            && nextObs - at <= CASCADE_GRACE_MS
+            && !otherAccountObservedIn(at, nextObs, onlyAccount)
+          ) {
+            return onlyAccount
           }
         }
       }
@@ -551,26 +569,46 @@ export function resolveAntigravityAccountRoster(input: {
   const fileActiveId = validAccountId(input.accountsFile.activeAccountId)
   if (fileActiveId) knownIds.add(fileActiveId)
 
+  // Exclude accounts explicitly removed by the user unless they have been
+  // re-registered in `accountsFile.accounts` or are currently `activeAccountId`.
+  const removedIds = new Set<string>()
+  for (const rawId of input.accountsFile.removedAccountIds ?? []) {
+    const id = validAccountId(rawId)
+    if (id && !knownIds.has(id)) removedIds.add(id)
+  }
+
   const lastReadingAt = new Map<string, number>()
   const lastReadingPlan = new Map<string, string>()
   let latestTaggedReadingAccount: string | null = null
+  let latestTaggedReadingAt = -Infinity
   for (const r of sortedReadings) {
     const id = validAccountId(r.account)
-    if (!id) continue
+    if (!id || removedIds.has(id)) continue
     knownIds.add(id)
-    latestTaggedReadingAccount = id
-    if (Number.isFinite(r.at)) lastReadingAt.set(id, r.at)
+    if (Number.isFinite(r.at)) {
+      lastReadingAt.set(id, r.at)
+      if (r.at >= latestTaggedReadingAt) {
+        latestTaggedReadingAt = r.at
+        latestTaggedReadingAccount = id
+      }
+    } else if (latestTaggedReadingAccount === null) {
+      latestTaggedReadingAccount = id
+    }
     if (r.plan) lastReadingPlan.set(id, r.plan)
   }
 
   const lastTimelineAt = new Map<string, number>()
   let latestTimelineAccount: string | null = null
+  let latestTimelineAt = -Infinity
   for (const { ms, entry } of sortedTimeline) {
     const id = validAccountId(entry.account)
-    if (!id) continue
+    if (!id || removedIds.has(id)) continue
     knownIds.add(id)
-    latestTimelineAccount = id
     lastTimelineAt.set(id, ms)
+    if (ms >= latestTimelineAt) {
+      latestTimelineAt = ms
+      latestTimelineAccount = id
+    }
   }
 
   const provisional = [...knownIds].map(id => {
@@ -602,9 +640,12 @@ export function resolveAntigravityAccountRoster(input: {
     return a.id.localeCompare(b.id)
   })
 
+  const inferredActiveId = latestTaggedReadingAccount && latestTimelineAccount
+    ? (latestTimelineAt > latestTaggedReadingAt ? latestTimelineAccount : latestTaggedReadingAccount)
+    : (latestTaggedReadingAccount ?? latestTimelineAccount)
+
   const activeAccountId = fileActiveId
-    ?? latestTaggedReadingAccount
-    ?? latestTimelineAccount
+    ?? inferredActiveId
     ?? provisional[0]?.id
     ?? null
 

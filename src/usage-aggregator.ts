@@ -426,12 +426,22 @@ function buildAntigravityAccountSelector(
     || selectedId === ANTIGRAVITY_LEGACY_ACCOUNT_ID
 
   if (includeLegacy) {
-    const legacyPlan = [...ctx.legacyReadings].reverse().find(r => r.plan)?.plan ?? null
-    const legacyTimes = [
-      ...ctx.legacyReadings.map(r => r.at),
-      ...(legacyCalls.lastAt !== null ? [legacyCalls.lastAt] : []),
-    ].filter(Number.isFinite)
-    const legacyLastSeenAt = legacyTimes.length > 0 ? new Date(Math.max(...legacyTimes)).toISOString() : null
+    let legacyPlan: string | null = null
+    for (let i = ctx.legacyReadings.length - 1; i >= 0; i--) {
+      const plan = ctx.legacyReadings[i]!.plan
+      if (plan) {
+        legacyPlan = plan
+        break
+      }
+    }
+    let maxLegacyMs = -Infinity
+    for (const r of ctx.legacyReadings) {
+      if (Number.isFinite(r.at) && r.at > maxLegacyMs) maxLegacyMs = r.at
+    }
+    if (legacyCalls.lastAt !== null && Number.isFinite(legacyCalls.lastAt) && legacyCalls.lastAt > maxLegacyMs) {
+      maxLegacyMs = legacyCalls.lastAt
+    }
+    const legacyLastSeenAt = Number.isFinite(maxLegacyMs) ? new Date(maxLegacyMs).toISOString() : null
     options.push({
       id: ANTIGRAVITY_LEGACY_ACCOUNT_ID,
       label: 'Legacy',
