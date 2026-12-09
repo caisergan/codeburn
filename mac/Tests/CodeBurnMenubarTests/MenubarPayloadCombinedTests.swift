@@ -60,6 +60,69 @@ struct MenubarPayloadCombinedTests {
         let payload = try JSONDecoder().decode(MenubarPayload.self, from: json)
 
         #expect(payload.combined == nil)
+        #expect(payload.antigravityAccounts == nil)
+        #expect(MenubarPayload.empty.antigravityAccounts == nil)
+    }
+
+    @Test("decodes antigravityAccounts selector with optional metadata and activeAccountId fallback")
+    func decodesAntigravityAccountsSelector() throws {
+        let json = Data("""
+        {
+          "generated": "2026-12-09T14:15:00.000Z",
+          "current": {
+            "label": "Today",
+            "cost": 1.25,
+            "calls": 2,
+            "sessions": 1,
+            "inputTokens": 100,
+            "outputTokens": 50
+          },
+          "optimize": {
+            "findingCount": 0,
+            "savingsUSD": 0,
+            "topFindings": []
+          },
+          "history": {
+            "daily": []
+          },
+          "antigravityAccounts": {
+            "selectedId": "acc_24df17f4f3d9904d",
+            "activeAccountId": "acc_24df17f4f3d9904d",
+            "options": [
+              {
+                "id": "acc_24df17f4f3d9904d",
+                "label": "Work Ultra",
+                "email": "alice@example.com",
+                "plan": "Google AI Ultra",
+                "active": true,
+                "isLegacy": false
+              },
+              {
+                "id": "legacy",
+                "label": "Earlier (unattributed)",
+                "isLegacy": true
+              }
+            ]
+          }
+        }
+        """.utf8)
+
+        let payload = try JSONDecoder().decode(MenubarPayload.self, from: json)
+        let selector = try #require(payload.antigravityAccounts)
+        #expect(selector.selectedId == "acc_24df17f4f3d9904d")
+        #expect(selector.activeId == "acc_24df17f4f3d9904d")
+        #expect(selector.options.count == 2)
+        #expect(selector.options[0].id == "acc_24df17f4f3d9904d")
+        #expect(selector.options[0].label == "Work Ultra")
+        #expect(selector.options[0].email == "alice@example.com")
+        #expect(selector.options[0].plan == "Google AI Ultra")
+        #expect(selector.options[0].active == true)
+        #expect(selector.options[0].isLegacy == false)
+        #expect(selector.options[1].id == "legacy")
+        #expect(selector.options[1].email == nil)
+        #expect(selector.options[1].plan == nil)
+        #expect(selector.options[1].active == false)
+        #expect(selector.options[1].isLegacy == true)
     }
 }
 

@@ -31,10 +31,64 @@ struct AntigravityLimitsReport: Decodable, Equatable, Sendable {
         }
     }
 
+    struct AccountSummary: Decodable, Equatable, Sendable, Identifiable {
+        let id: String
+        let email: String?
+        let label: String?
+        let plan: String?
+        let lastSeenAt: Date?
+        let active: Bool
+        let isLegacy: Bool?
+        let hasReadings: Bool
+        let hasCalls: Bool
+
+        private enum CodingKeys: String, CodingKey {
+            case id, email, label, plan, lastSeenAt, active, isLegacy, hasReadings, hasCalls
+        }
+
+        init(
+            id: String,
+            email: String? = nil,
+            label: String? = nil,
+            plan: String? = nil,
+            lastSeenAt: Date? = nil,
+            active: Bool = false,
+            isLegacy: Bool? = nil,
+            hasReadings: Bool = false,
+            hasCalls: Bool = false
+        ) {
+            self.id = id
+            self.email = email
+            self.label = label
+            self.plan = plan
+            self.lastSeenAt = lastSeenAt
+            self.active = active
+            self.isLegacy = isLegacy
+            self.hasReadings = hasReadings
+            self.hasCalls = hasCalls
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            email = try c.decodeIfPresent(String.self, forKey: .email)
+            label = try c.decodeIfPresent(String.self, forKey: .label)
+            plan = try c.decodeIfPresent(String.self, forKey: .plan)
+            lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt)
+            active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+            isLegacy = try c.decodeIfPresent(Bool.self, forKey: .isLegacy)
+            hasReadings = try c.decodeIfPresent(Bool.self, forKey: .hasReadings) ?? false
+            hasCalls = try c.decodeIfPresent(Bool.self, forKey: .hasCalls) ?? false
+        }
+    }
+
     let generatedAt: Date
     let plan: String?
     let readingsThrough: Date?
     let groups: [Group]
+    let accountId: String?
+    let activeAccountId: String?
+    let accounts: [AccountSummary]?
 
     /// The groups worth a switch: those with activity, else the first one.
     var shownGroups: [Group] {
@@ -91,6 +145,7 @@ enum AntigravityLimitReadingLog {
     static func successLine(_ usage: AntigravityUsage, at now: Date) -> [String: Any]? {
         guard !usage.groups.isEmpty else { return nil }
         var line: [String: Any] = ["at": isoFormatter.string(from: now), "ok": true, "source": usage.source == .local ? "local" : "remote"]
+        if let accountId = usage.accountId, !accountId.isEmpty { line["account"] = accountId }
         if let plan = usage.plan, !plan.isEmpty { line["plan"] = plan }
         line["groups"] = usage.groups.map { group -> [String: Any] in
             var row: [String: Any] = ["id": group.id, "name": group.name, "models": group.models]
@@ -101,9 +156,23 @@ enum AntigravityLimitReadingLog {
         return line
     }
 
+    static func failureLine(
+        _ reason: ClaudeLimitReadingLog.FailureReason,
+        accountId: String? = nil,
+        at now: Date
+    ) -> [String: Any] {
+        var line = ClaudeLimitReadingLog.failureLine(reason, retryAfter: nil, at: now)
+        if let accountId, !accountId.isEmpty {
+            line["account"] = accountId
+        }
+        return line
+    }
+
     static func record(_ usage: AntigravityUsage, at now: Date = Date(), log: ClaudeLimitReadingLog = shared) async {
         if let line = successLine(usage, at: now) {
             await log.recordLine(line, at: now)
+        } else if let accountId = usage.accountId, !accountId.isEmpty {
+            await log.recordLine(failureLine(.noWindows, accountId: accountId, at: now), at: now)
         } else {
             await log.recordFailure(.noWindows, retryAfter: nil, at: now)
         }
@@ -120,9 +189,18 @@ enum AntigravityLimitReadingLog {
         }
     }
 
-    static func recordFailure(_ error: Error, at now: Date = Date()) async {
+    static func recordFailure(
+        _ error: Error,
+        accountId: String? = nil,
+        at now: Date = Date(),
+        log: ClaudeLimitReadingLog = shared
+    ) async {
         guard !(error is CancellationError), let reason = failureReason(error) else { return }
-        await shared.recordFailure(reason, retryAfter: nil, at: now)
+        if let accountId, !accountId.isEmpty {
+            await log.recordLine(failureLine(reason, accountId: accountId, at: now), at: now)
+        } else {
+            await log.recordFailure(reason, retryAfter: nil, at: now)
+        }
     }
 }
 
@@ -150,5 +228,28 @@ enum AntigravityActivity {
         return ["antigravity", "antigravity-cli", "antigravity-ide"]
             .map { (gemini as NSString).appendingPathComponent($0) }
             .filter { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// Extracts the cascade/conversation id from a watched Antigravity file path
+    /// (e.g. `.../conversations/<uuid>.db-wal` -> `<uuid>`). Returns nil for files
+    /// outside `conversations/` or `implicit/`, or without a known conversation suffix.
+    static func cascadeId(fromPath path: String) -> String? {
+        let url = URL(fileURLWithPath: path)
+        let parent = url.deletingLastPathComponent().lastPathComponent.lowercased()
+        guard parent == "conversations" || parent == "implicit" else { return nil }
+        let filename = url.lastPathComponent
+        let lower = filename.lowercased()
+        let stem: String
+        if lower.hasSuffix(".db-wal") {
+            stem = String(filename.dropLast(".db-wal".count))
+        } else if lower.hasSuffix(".db") {
+            stem = String(filename.dropLast(".db".count))
+        } else if lower.hasSuffix(".pb") {
+            stem = String(filename.dropLast(".pb".count))
+        } else {
+            return nil
+        }
+        let trimmed = stem.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }

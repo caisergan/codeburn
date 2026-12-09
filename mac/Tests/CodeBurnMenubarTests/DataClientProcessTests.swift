@@ -74,6 +74,58 @@ struct DataClientProcessTests {
         #expect(!args.contains("--claude-config-source"))
     }
 
+    @Test("status argv local includes Antigravity account filter and combined omits it")
+    func statusSubcommandAntigravityAccountFilter() {
+        let localArgs = DataClient.statusSubcommand(
+            period: .today,
+            provider: .antigravity,
+            includeOptimize: false,
+            scope: .local,
+            antigravityAccountId: "acc_24df17f4f3d9904d"
+        )
+        #expect(value(after: "--antigravity-account", in: localArgs) == "acc_24df17f4f3d9904d")
+
+        let emptyArgs = DataClient.statusSubcommand(
+            period: .today,
+            provider: .antigravity,
+            includeOptimize: false,
+            scope: .local,
+            antigravityAccountId: ""
+        )
+        #expect(!emptyArgs.contains("--antigravity-account"))
+
+        let combinedArgs = DataClient.statusSubcommand(
+            period: .today,
+            provider: .antigravity,
+            includeOptimize: false,
+            scope: .combined,
+            antigravityAccountId: "acc_24df17f4f3d9904d"
+        )
+        #expect(value(after: "--scope", in: combinedArgs) == "combined")
+        #expect(!combinedArgs.contains("--antigravity-account"))
+    }
+
+    @Test("antigravityLimitsSubcommand adds --account and fetchAntigravityLimits falls back on nonZeroExit")
+    func antigravityLimitsAccountFlagAndFallback() async throws {
+        let scoped = DataClient.antigravityLimitsSubcommand(accountId: "acc_24df17f4f3d9904d")
+        #expect(scoped == ["limits", "--format", "json", "--provider", "antigravity", "--account", "acc_24df17f4f3d9904d"])
+        #expect(ServeConnection.isEligible(scoped))
+        #expect(DataClient.antigravityLimitsSubcommand(accountId: nil) == DataClient.antigravityLimitsSubcommand)
+        #expect(DataClient.antigravityLimitsSubcommand(accountId: "") == DataClient.antigravityLimitsSubcommand)
+
+        let validJSON = try AntigravityLimitsFixture.json()
+        var invocations: [[String]] = []
+        let report = try await DataClient.fetchAntigravityLimits(accountId: "acc_24df17f4f3d9904d") { args in
+            invocations.append(args)
+            if args.contains("--account") {
+                return DataClient.ProcessResult(stdout: Data(), stderr: "unknown option '--account'", exitCode: 1)
+            }
+            return DataClient.ProcessResult(stdout: validJSON, stderr: "", exitCode: 0)
+        }
+        #expect(invocations == [scoped, DataClient.antigravityLimitsSubcommand])
+        #expect(report.plan == "Google AI Pro")
+    }
+
     @Test("status argv supports LingTai TUI provider")
     func statusSubcommandSupportsLingTaiTUI() {
         let args = DataClient.statusSubcommand(

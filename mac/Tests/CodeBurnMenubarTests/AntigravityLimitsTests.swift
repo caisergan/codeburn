@@ -36,14 +36,14 @@ enum AntigravityLimitsFixture {
 final class AntigravityLimitsTests: XCTestCase {
     private var logPath: String!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         logPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("ag-limits-\(UUID().uuidString).jsonl")
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         try? FileManager.default.removeItem(atPath: logPath)
-        super.tearDown()
+        try await super.tearDown()
     }
 
     func testDecodesGroupsAndShowsOnlyTheUsedOnes() throws {
@@ -115,6 +115,147 @@ final class AntigravityLimitsTests: XCTestCase {
         XCTAssertEqual(AntigravityLimitReadingLog.failureReason(AntigravitySubscriptionService.FetchError.signedOut), .auth)
         XCTAssertEqual(AntigravityLimitReadingLog.failureReason(AntigravitySubscriptionService.FetchError.remote("503")), .network)
         XCTAssertEqual(AntigravityLimitReadingLog.failureReason(URLError(.timedOut)), .network)
+    }
+
+    func testLogsAccountIdOnSuccessAndFailureLines() async throws {
+        let accountId = AntigravityAccountIdentity.accountId(forEmail: "alice@example.com")
+        let resets = ISO8601DateFormatter().date(from: "2026-12-09T18:39:00Z")
+        let scopedUsage = AntigravityUsage(
+            details: [],
+            plan: "Google AI Ultra",
+            fetchedAt: Date(timeIntervalSince1970: 1_796_825_700),
+            groups: [
+                .init(
+                    id: "gemini",
+                    name: "Gemini Models",
+                    models: ["Gemini 3.1 Pro (High)"],
+                    fiveHour: .init(remainingFraction: 0.97, resetsAt: resets),
+                    weekly: .init(remainingFraction: 0.99, resetsAt: nil)
+                ),
+            ],
+            source: .local,
+            accountEmail: "alice@example.com",
+            accountId: accountId
+        )
+        let log = ClaudeLimitReadingLog(path: logPath)
+        let at = Date(timeIntervalSince1970: 1_796_825_700)
+        await AntigravityLimitReadingLog.record(scopedUsage, at: at, log: log)
+        await AntigravityLimitReadingLog.recordFailure(
+            AntigravitySubscriptionService.FetchError.signedOut,
+            accountId: accountId,
+            at: at.addingTimeInterval(60),
+            log: log
+        )
+        await AntigravityLimitReadingLog.recordFailure(
+            AntigravitySubscriptionService.FetchError.remote("503"),
+            at: at.addingTimeInterval(120),
+            log: log
+        )
+
+        let text = try String(contentsOfFile: logPath, encoding: .utf8)
+        let rows = try text.split(separator: "\n").map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertEqual(rows[0]["ok"] as? Bool, true)
+        XCTAssertEqual(rows[0]["account"] as? String, accountId)
+        XCTAssertEqual(rows[1]["ok"] as? Bool, false)
+        XCTAssertEqual(rows[1]["reason"] as? String, "auth")
+        XCTAssertEqual(rows[1]["account"] as? String, accountId)
+        XCTAssertEqual(rows[2]["ok"] as? Bool, false)
+        XCTAssertEqual(rows[2]["reason"] as? String, "network")
+        XCTAssertNil(rows[2]["account"])
+    }
+
+    func testDecodesMultiAccountLimitsReportAndStaysBackwardsCompatibleWithLegacyJSON() throws {
+        // Legacy fixture without account fields decodes with nil account metadata.
+        let legacy = try AntigravityLimitsFixture.report()
+        XCTAssertNil(legacy.accountId)
+        XCTAssertNil(legacy.activeAccountId)
+        XCTAssertNil(legacy.accounts)
+
+        // Multi-account JSON with accountId, activeAccountId, and accounts array.
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: AntigravityLimitsFixture.json()) as? [String: Any])
+        root["accountId"] = "acc_24df17f4f3d9904d"
+        root["activeAccountId"] = "acc_24df17f4f3d9904d"
+        root["accounts"] = [
+            [
+                "id": "acc_24df17f4f3d9904d",
+                "email": "alice@example.com",
+                "label": "Work Ultra",
+                "plan": "Google AI Ultra",
+                "lastSeenAt": "2026-12-09T14:15:00.000Z",
+                "active": true,
+                "isLegacy": false,
+                "hasReadings": true,
+                "hasCalls": true,
+            ] as [String: Any],
+            [
+                "id": "legacy",
+                "active": false,
+                "isLegacy": true,
+                "hasReadings": true,
+                "hasCalls": true,
+            ] as [String: Any],
+        ]
+        let report = try AntigravityLimitsReport.decode(JSONSerialization.data(withJSONObject: root))
+        XCTAssertEqual(report.accountId, "acc_24df17f4f3d9904d")
+        XCTAssertEqual(report.activeAccountId, "acc_24df17f4f3d9904d")
+        XCTAssertEqual(report.accounts?.count, 2)
+        XCTAssertEqual(report.accounts?[0].id, "acc_24df17f4f3d9904d")
+        XCTAssertEqual(report.accounts?[0].email, "alice@example.com")
+        XCTAssertEqual(report.accounts?[0].label, "Work Ultra")
+        XCTAssertEqual(report.accounts?[0].plan, "Google AI Ultra")
+        XCTAssertNotNil(report.accounts?[0].lastSeenAt)
+        XCTAssertEqual(report.accounts?[0].active, true)
+        XCTAssertEqual(report.accounts?[0].isLegacy, false)
+        XCTAssertEqual(report.accounts?[0].hasReadings, true)
+        XCTAssertEqual(report.accounts?[0].hasCalls, true)
+        XCTAssertEqual(report.accounts?[1].id, "legacy")
+        XCTAssertEqual(report.accounts?[1].isLegacy, true)
+        XCTAssertNil(report.accounts?[1].email)
+    }
+
+    func testActivityMonitorFileWriteCallbackAndCascadeIdExtraction() {
+        XCTAssertEqual(
+            AntigravityActivity.cascadeId(fromPath: "/Users/alice/.gemini/antigravity/conversations/347ba183-6d5a-4342.db-wal"),
+            "347ba183-6d5a-4342"
+        )
+        XCTAssertEqual(
+            AntigravityActivity.cascadeId(fromPath: "/Users/alice/.gemini/antigravity-cli/conversations/abc-123.db"),
+            "abc-123"
+        )
+        XCTAssertEqual(
+            AntigravityActivity.cascadeId(fromPath: "/Users/alice/.gemini/antigravity-ide/implicit/imp-99.pb"),
+            "imp-99"
+        )
+        XCTAssertNil(AntigravityActivity.cascadeId(fromPath: "/Users/alice/.gemini/antigravity/global.db"))
+        XCTAssertNil(AntigravityActivity.cascadeId(fromPath: "/Users/alice/.gemini/antigravity/conversations/notes.txt"))
+
+        final class Capture: @unchecked Sendable {
+            var events: [(String, Date)] = []
+        }
+        let capture = Capture()
+        let monitor = ClaudeActivityMonitor(
+            label: "test.activity-callback",
+            suffixes: [".db", ".db-wal", ".pb"]
+        ) { path, date in
+            capture.events.append((path, date))
+        }
+        let t1 = Date(timeIntervalSince1970: 1_796_825_700)
+        monitor.noteWrite(at: t1)
+        XCTAssertEqual(monitor.lastWriteAt, t1)
+        XCTAssertNil(monitor.lastWrittenPath)
+        XCTAssertTrue(capture.events.isEmpty)
+
+        let path = "/Users/alice/.gemini/antigravity/conversations/conv-1.db-wal"
+        let t2 = t1.addingTimeInterval(10)
+        monitor.noteWrite(at: t2, path: path)
+        XCTAssertEqual(monitor.lastWriteAt, t2)
+        XCTAssertEqual(monitor.lastWrittenPath, path)
+        XCTAssertEqual(capture.events.count, 1)
+        XCTAssertEqual(capture.events.first?.0, path)
+        XCTAssertEqual(capture.events.first?.1, t2)
     }
 
     func testActivityMonitorCountsOnlyItsOwnSuffixes() {

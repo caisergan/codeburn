@@ -45,6 +45,7 @@ final class AntigravityQuotaTests: XCTestCase {
         lsof: String = "",
         lsofByPid: [String: String] = [:],
         psError: Error? = nil,
+        keychainEmail: String? = nil,
         recorder: CallRecorder,
         log: LogRecorder = LogRecorder(),
         respond: @escaping @Sendable (Int, Bool, String) -> (status: Int, text: String)?
@@ -65,7 +66,8 @@ final class AntigravityQuotaTests: XCTestCase {
                 return respond(port, tls, path)
             },
             now: { Self.now },
-            log: { log.record($0) }
+            log: { log.record($0) },
+            keychainEmail: { keychainEmail }
         )
     }
 
@@ -605,5 +607,95 @@ final class AntigravityQuotaTests: XCTestCase {
         XCTAssertTrue(recorder.calls.contains { $0.port == 60555 })
         XCTAssertTrue(recorder.calls.contains { $0.port == 60556 })
         XCTAssertTrue(recorder.calls.contains { $0.port == 60557 })
+    }
+
+    // MARK: - Account identity extraction
+
+    func testEmailFromStatusReadsTopLevelAndResponseWrappedUserStatus() {
+        XCTAssertEqual(
+            AntigravitySubscriptionService.emailFromStatus(["userStatus": ["email": "  Alice@Example.com \n"]]),
+            "Alice@Example.com"
+        )
+        XCTAssertEqual(
+            AntigravitySubscriptionService.emailFromStatus(["response": ["userStatus": ["email": "bob@gmail.com"]]]),
+            "bob@gmail.com"
+        )
+        XCTAssertNil(AntigravitySubscriptionService.emailFromStatus(["userStatus": ["email": "not-an-email"]]))
+        XCTAssertNil(AntigravitySubscriptionService.emailFromStatus(["userStatus": ["email": "   "]]))
+        XCTAssertNil(AntigravitySubscriptionService.emailFromStatus(["userStatus": [:]]))
+        XCTAssertNil(AntigravitySubscriptionService.emailFromStatus(nil))
+    }
+
+    func testRefreshPopulatesAccountEmailAndIdFromGetUserStatusAndPrefersLocalOverKeychain() async throws {
+        let recorder = CallRecorder()
+        let deps = Self.makeDeps(
+            ps: Self.appLine,
+            lsof: "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+            keychainEmail: "keychain-other@example.com",
+            recorder: recorder
+        ) { _, tls, path in
+            guard tls else { return nil }
+            if path.contains("RetrieveUserQuotaSummary") {
+                return (200, #"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.8}]}]}}"#)
+            }
+            return (200, #"{"userStatus":{"email":"  Alice@Example.com ","userTier":{"name":"Google AI Ultra"}}}"#)
+        }
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+        XCTAssertEqual(usage.accountEmail, "Alice@Example.com")
+        XCTAssertEqual(usage.accountId, "acc_24df17f4f3d9904d")
+        XCTAssertEqual(usage.plan, "Google AI Ultra")
+    }
+
+    func testRefreshFallsBackToKeychainEmailWhenGetUserStatusOmitsEmail() async throws {
+        let recorder = CallRecorder()
+        let deps = Self.makeDeps(
+            ps: Self.cliLine,
+            lsof: "agy 1237 user 5u IPv4 0x1 0t0 TCP 127.0.0.1:60555 (LISTEN)\n",
+            keychainEmail: "alice@example.com",
+            recorder: recorder
+        ) { _, tls, path in
+            guard tls else { return nil }
+            if path.contains("RetrieveUserQuotaSummary") {
+                return (200, #"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.9}]}]}}"#)
+            }
+            return (200, #"{"userStatus":{"userTier":{"name":"Google AI Pro"}}}"#)
+        }
+        let usage = try await AntigravitySubscriptionService.refresh(deps: deps)
+        XCTAssertEqual(usage.accountEmail, "alice@example.com")
+        XCTAssertEqual(usage.accountId, "acc_24df17f4f3d9904d")
+    }
+
+    func testDetectActiveAccountEmailPrefersKeychainWithoutProbingServers() async {
+        let recorder = CallRecorder()
+        let deps = Self.makeDeps(
+            ps: Self.appLine,
+            lsof: "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+            keychainEmail: "  Alice@Example.com ",
+            recorder: recorder
+        ) { _, _, _ in
+            XCTFail("should not probe loopback servers when keychain returns an email")
+            return nil
+        }
+        let detected = await AntigravitySubscriptionService.detectActiveAccountEmail(deps: deps)
+        XCTAssertEqual(detected?.email, "Alice@Example.com")
+        XCTAssertEqual(detected?.source, "keychain")
+        XCTAssertTrue(recorder.calls.isEmpty)
+    }
+
+    func testDetectActiveAccountEmailFallsBackToLocalGetUserStatusOnly() async {
+        let recorder = CallRecorder()
+        let deps = Self.makeDeps(
+            ps: Self.appLine,
+            lsof: "language_server 1234 user 12u IPv4 0x1 0t0 TCP 127.0.0.1:60123 (LISTEN)\n",
+            keychainEmail: nil,
+            recorder: recorder
+        ) { _, tls, path in
+            guard tls, path.contains("GetUserStatus") else { return nil }
+            return (200, #"{"response":{"userStatus":{"email":"alice@example.com"}}}"#)
+        }
+        let detected = await AntigravitySubscriptionService.detectActiveAccountEmail(deps: deps)
+        XCTAssertEqual(detected?.email, "alice@example.com")
+        XCTAssertEqual(detected?.source, "local")
+        XCTAssertEqual(recorder.calls.map(\.path), [Self.statusPath])
     }
 }

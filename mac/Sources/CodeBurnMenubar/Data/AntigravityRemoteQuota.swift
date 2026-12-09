@@ -45,6 +45,14 @@ enum AntigravityRemoteQuota {
         let accessToken: String
         let refreshToken: String?
         let expiry: Date?
+        let email: String?
+
+        init(accessToken: String, refreshToken: String?, expiry: Date?, email: String? = nil) {
+            self.accessToken = accessToken
+            self.refreshToken = refreshToken
+            self.expiry = expiry
+            self.email = email
+        }
     }
 
     struct OAuthClient: Equatable, Sendable {
@@ -107,7 +115,15 @@ enum AntigravityRemoteQuota {
         let token = root["token"] as? [String: Any] ?? root
         guard let access = token["access_token"] as? String, !access.isEmpty else { return nil }
         let refresh = (token["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        return Grant(accessToken: access, refreshToken: refresh, expiry: parseDate(token["expiry"]))
+        let email = AntigravityAccountIdentity.cleanEmail(root["id_token_email"])
+        return Grant(accessToken: access, refreshToken: refresh, expiry: parseDate(token["expiry"]), email: email)
+    }
+
+    /// Reads the signed-in Antigravity email directly from the login keychain
+    /// grant with zero network calls and no binary scanning.
+    static func readActiveAccountEmail(deps: Deps = .live) async -> String? {
+        guard let raw = await deps.readKeychain() else { return nil }
+        return parseGrant(raw)?.email
     }
 
     private static func base64Decode(_ value: String) -> Data? {
@@ -354,12 +370,16 @@ enum AntigravityRemoteQuota {
         let parsed = try? JSONSerialization.jsonObject(with: quotaData)
         let windows = AntigravitySubscriptionService.decodeSummary(parsed)
         guard !windows.isEmpty else { throw FetchError.http(quotaResponse.statusCode) }
+        let accountEmail = grant.email
+        let accountId = accountEmail.map(AntigravityAccountIdentity.accountId(forEmail:))
         return AntigravityUsage(
             details: windows.sorted { $0.usedPercent > $1.usedPercent },
             plan: planFromLoadCodeAssist(assist),
             fetchedAt: deps.now(),
             groups: AntigravitySubscriptionService.decodeGroups(parsed),
-            source: .remote
+            source: .remote,
+            accountEmail: accountEmail,
+            accountId: accountId
         )
     }
 }

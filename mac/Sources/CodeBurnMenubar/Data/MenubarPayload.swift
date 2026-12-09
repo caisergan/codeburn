@@ -14,6 +14,7 @@ struct MenubarPayload: Codable, Sendable {
     let history: HistoryBlock
     let combined: CombinedUsage?
     let claudeConfigs: ClaudeConfigSelector?
+    let antigravityAccounts: AntigravityAccountSelector?
     /// Sessions whose transcript was appended inside the CLI's liveness window.
     /// Absent on payloads from a CLI that predates the block, so absence means
     /// "unknown", not "nothing running": the popover hides the section either way.
@@ -35,7 +36,8 @@ struct MenubarPayload: Codable, Sendable {
          stale: Bool? = nil,
          liveSessions: LiveSessionsBlock? = nil,
          telemetrySnapshot: JSONValue? = nil,
-         cursorSync: CursorSyncStatus? = nil) {
+         cursorSync: CursorSyncStatus? = nil,
+         antigravityAccounts: AntigravityAccountSelector? = nil) {
         self.cursorSync = cursorSync
         self.liveSessions = liveSessions
         self.telemetrySnapshot = telemetrySnapshot
@@ -46,10 +48,11 @@ struct MenubarPayload: Codable, Sendable {
         self.history = history
         self.combined = combined
         self.claudeConfigs = claudeConfigs
+        self.antigravityAccounts = antigravityAccounts
     }
 
     enum CodingKeys: String, CodingKey {
-        case generated, stale, current, optimize, history, combined, claudeConfigs, liveSessions
+        case generated, stale, current, optimize, history, combined, claudeConfigs, antigravityAccounts, liveSessions
         case telemetrySnapshot, cursorSync
     }
 
@@ -62,6 +65,7 @@ struct MenubarPayload: Codable, Sendable {
         history = try c.decode(HistoryBlock.self, forKey: .history)
         combined = try c.decodeIfPresent(CombinedUsage.self, forKey: .combined)
         claudeConfigs = try c.decodeIfPresent(ClaudeConfigSelector.self, forKey: .claudeConfigs)
+        antigravityAccounts = try c.decodeIfPresent(AntigravityAccountSelector.self, forKey: .antigravityAccounts)
         liveSessions = try c.decodeIfPresent(LiveSessionsBlock.self, forKey: .liveSessions)
         telemetrySnapshot = try c.decodeIfPresent(JSONValue.self, forKey: .telemetrySnapshot)
         // A status line must never cost the whole payload.
@@ -181,6 +185,78 @@ struct ClaudeConfigOption: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let label: String
     let path: String
+}
+
+struct AntigravityAccountSelector: Codable, Equatable, Sendable {
+    let selectedId: String?
+    let activeId: String?
+    let options: [AntigravityAccountSelectorOption]
+
+    init(
+        selectedId: String? = nil,
+        activeId: String? = nil,
+        options: [AntigravityAccountSelectorOption]
+    ) {
+        self.selectedId = selectedId
+        self.activeId = activeId
+        self.options = options
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case selectedId, activeId, options
+    }
+
+    private enum FallbackCodingKeys: String, CodingKey {
+        case activeAccountId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let fallback = try decoder.container(keyedBy: FallbackCodingKeys.self)
+        selectedId = try c.decodeIfPresent(String.self, forKey: .selectedId)
+        activeId = try c.decodeIfPresent(String.self, forKey: .activeId)
+            ?? fallback.decodeIfPresent(String.self, forKey: .activeAccountId)
+        options = try c.decodeIfPresent([AntigravityAccountSelectorOption].self, forKey: .options) ?? []
+    }
+}
+
+struct AntigravityAccountSelectorOption: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let label: String
+    let email: String?
+    let plan: String?
+    let active: Bool
+    let isLegacy: Bool
+
+    init(
+        id: String,
+        label: String,
+        email: String? = nil,
+        plan: String? = nil,
+        active: Bool = false,
+        isLegacy: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.email = email
+        self.plan = plan
+        self.active = active
+        self.isLegacy = isLegacy
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, email, plan, active, isLegacy
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        email = try c.decodeIfPresent(String.self, forKey: .email)
+        plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        isLegacy = try c.decodeIfPresent(Bool.self, forKey: .isLegacy) ?? false
+    }
 }
 
 struct CombinedUsage: Codable, Sendable {
@@ -849,6 +925,7 @@ extension MenubarPayload {
         optimize: OptimizeBlock(findingCount: 0, savingsUSD: 0, topFindings: []),
         history: HistoryBlock(daily: []),
         combined: nil,
-        claudeConfigs: nil
+        claudeConfigs: nil,
+        antigravityAccounts: nil
     )
 }

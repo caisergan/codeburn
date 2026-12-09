@@ -62,6 +62,7 @@ struct DataClient {
                       includeOptimize: Bool,
                       scope: MenubarScope = .local,
                       claudeConfigSourceId: String? = nil,
+                      antigravityAccountId: String? = nil,
                       bypassResident: Bool = false,
                       qualityOfService: QualityOfService = .userInitiated) async throws -> MenubarPayload {
 #if DEBUG
@@ -76,7 +77,8 @@ struct DataClient {
             provider: provider,
             includeOptimize: includeOptimize,
             scope: scope,
-            claudeConfigSourceId: claudeConfigSourceId
+            claudeConfigSourceId: claudeConfigSourceId,
+            antigravityAccountId: antigravityAccountId
         )
         let result = try await runCLI(
             subcommand: subcommand,
@@ -110,10 +112,54 @@ struct DataClient {
 
     static let antigravityLimitsSubcommand = ["limits", "--format", "json", "--provider", "antigravity"]
 
+    static func antigravityLimitsSubcommand(accountId: String?) -> [String] {
+        guard let accountId, !accountId.isEmpty else {
+            return antigravityLimitsSubcommand
+        }
+        return antigravityLimitsSubcommand + ["--account", accountId]
+    }
+
     /// Antigravity 5-hour sessions and weeks per quota group. Read-only and
     /// network-free: it reads the reading log this app writes.
-    static func fetchAntigravityLimits(qualityOfService: QualityOfService = .utility) async throws -> AntigravityLimitsReport {
-        let result = try await runCLI(subcommand: antigravityLimitsSubcommand, qualityOfService: qualityOfService)
+    static func fetchAntigravityLimits(
+        accountId: String? = nil,
+        qualityOfService: QualityOfService = .utility
+    ) async throws -> AntigravityLimitsReport {
+        try await fetchAntigravityLimits(accountId: accountId) { subcommand in
+            try await runCLI(subcommand: subcommand, qualityOfService: qualityOfService)
+        }
+    }
+
+    /// Testable seam for `fetchAntigravityLimits(accountId:qualityOfService:)`.
+    static func fetchAntigravityLimits(
+        accountId: String?,
+        run: ([String]) async throws -> ProcessResult
+    ) async throws -> AntigravityLimitsReport {
+        if let accountId, !accountId.isEmpty {
+            // A CLI older than `--account` rejects it; fall back to the plain fetch.
+            do {
+                return try await decodeAntigravityLimits(
+                    subcommand: antigravityLimitsSubcommand(accountId: accountId),
+                    run: run
+                )
+            } catch DataClientError.nonZeroExit {
+                return try await decodeAntigravityLimits(
+                    subcommand: antigravityLimitsSubcommand,
+                    run: run
+                )
+            }
+        }
+        return try await decodeAntigravityLimits(
+            subcommand: antigravityLimitsSubcommand,
+            run: run
+        )
+    }
+
+    private static func decodeAntigravityLimits(
+        subcommand: [String],
+        run: ([String]) async throws -> ProcessResult
+    ) async throws -> AntigravityLimitsReport {
+        let result = try await run(subcommand)
         guard result.exitCode == 0 else {
             throw DataClientError.nonZeroExit(code: result.exitCode, stderr: result.stderr)
         }
@@ -187,7 +233,8 @@ struct DataClient {
                                  provider: ProviderFilter,
                                  includeOptimize: Bool,
                                  scope: MenubarScope = .local,
-                                 claudeConfigSourceId: String? = nil) -> [String] {
+                                 claudeConfigSourceId: String? = nil,
+                                 antigravityAccountId: String? = nil) -> [String] {
         let effectiveScope: MenubarScope = days.count > 1 ? .local : scope
         let effectiveProvider: ProviderFilter = effectiveScope == .combined ? .all : provider
         var subcommand = [
@@ -200,6 +247,9 @@ struct DataClient {
         }
         if effectiveScope == .local, let claudeConfigSourceId, !claudeConfigSourceId.isEmpty {
             subcommand.append(contentsOf: ["--claude-config-source", claudeConfigSourceId])
+        }
+        if effectiveScope == .local, let antigravityAccountId, !antigravityAccountId.isEmpty {
+            subcommand.append(contentsOf: ["--antigravity-account", antigravityAccountId])
         }
         if days.count > 1 {
             subcommand.append(contentsOf: ["--days", days.sorted().joined(separator: ",")])

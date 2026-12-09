@@ -41,6 +41,50 @@ struct AntigravityWarmResult: Codable, Equatable, Sendable, Identifiable {
     let reason: String?
     let detail: String?
     var resetsAt: Date?
+    /// Canonical Antigravity account id when known; nil for legacy entries.
+    var accountId: String? = nil
+
+    init(
+        id: UUID = UUID(),
+        at: Date,
+        trigger: String,
+        group: String,
+        groupName: String,
+        outcome: String,
+        reason: String?,
+        detail: String?,
+        resetsAt: Date? = nil,
+        accountId: String? = nil
+    ) {
+        self.id = id
+        self.at = at
+        self.trigger = trigger
+        self.group = group
+        self.groupName = groupName
+        self.outcome = outcome
+        self.reason = reason
+        self.detail = detail
+        self.resetsAt = resetsAt
+        self.accountId = accountId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, at, trigger, group, groupName, outcome, reason, detail, resetsAt, accountId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        at = try c.decode(Date.self, forKey: .at)
+        trigger = try c.decode(String.self, forKey: .trigger)
+        group = try c.decode(String.self, forKey: .group)
+        groupName = try c.decode(String.self, forKey: .groupName)
+        outcome = try c.decode(String.self, forKey: .outcome)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        resetsAt = try c.decodeIfPresent(Date.self, forKey: .resetsAt)
+        accountId = try c.decodeIfPresent(String.self, forKey: .accountId)
+    }
 }
 
 /// The 5-hour window a group was last seen running, for auto-warm: when it
@@ -89,24 +133,51 @@ enum AntigravityWarmRules {
         }
     }
 
+    /// Scopes a tracked window key to an account when known: `"<accountId>:<groupId>"`,
+    /// or bare `"<groupId>"` when no account id is available.
+    static func windowKey(groupId: String, accountId: String?) -> String {
+        if let accountId, !accountId.isEmpty {
+            return "\(accountId):\(groupId)"
+        }
+        return groupId
+    }
+
+    /// Parses a tracked window key back into `(accountId, groupId)`.
+    /// Bare legacy keys (no colon) yield `(nil, key)`.
+    static func parseWindowKey(_ key: String) -> (accountId: String?, groupId: String) {
+        guard let colon = key.firstIndex(of: ":") else { return (nil, key) }
+        let account = String(key[..<colon])
+        let group = String(key[key.index(after: colon)...])
+        guard !account.isEmpty, !group.isEmpty else { return (nil, key) }
+        return (account, group)
+    }
+
     /// Whether a group's reset at `resetsAt` should be auto-warmed at `now`:
     /// auto-warm on, the group selected, within 10 minutes after the reset,
     /// the reset inside the active hours, the window read above 2%, and
-    /// fewer than five automatic or scheduled starts today.
+    /// fewer than five automatic or scheduled starts today for this account.
     static func shouldAutoWarm(prefs: AntigravityWarmPrefs, group: String, window: AntigravityTrackedWindow,
-                               history: [AntigravityWarmResult], now: Date, calendar: Calendar = .current) -> Bool {
+                               history: [AntigravityWarmResult], accountId: String? = nil,
+                               now: Date, calendar: Calendar = .current) -> Bool {
         guard prefs.schedule.autoEnabled, prefs.groups.contains(group) else { return false }
         let late = now.timeIntervalSince(window.resetsAt)
         guard late >= 60, late <= 10 * 60 else { return false }
         guard window.maxPercent > WarmSchedulePrefs.autoMinPercent else { return false }
         let minutes = Int(window.resetsAt.timeIntervalSince(calendar.startOfDay(for: window.resetsAt)) / 60)
         guard WarmSchedulePrefs.autoHours.contains(minutes) else { return false }
-        return startsToday(history: history, group: group, now: now, calendar: calendar) < WarmSchedulePrefs.autoDailyCap
+        return startsToday(history: history, group: group, accountId: accountId, now: now, calendar: calendar) < WarmSchedulePrefs.autoDailyCap
     }
 
-    static func startsToday(history: [AntigravityWarmResult], group: String, now: Date, calendar: Calendar = .current) -> Int {
-        history.filter {
-            $0.group == group && $0.trigger != "manual" && $0.outcome == "started" && calendar.isDate($0.at, inSameDayAs: now)
+    static func startsToday(history: [AntigravityWarmResult], group: String, accountId: String? = nil,
+                            now: Date, calendar: Calendar = .current) -> Int {
+        let normalizedAccount = accountId.flatMap { $0.isEmpty ? nil : $0 }
+        return history.filter { entry in
+            guard entry.group == group,
+                  entry.trigger != "manual",
+                  entry.outcome == "started",
+                  calendar.isDate(entry.at, inSameDayAs: now) else { return false }
+            let entryAccount = entry.accountId.flatMap { $0.isEmpty ? nil : $0 }
+            return entryAccount == normalizedAccount
         }.count
     }
 
@@ -121,7 +192,8 @@ enum AntigravityWarmRules {
                   let bucket = group.fiveHour, let resets = bucket.resetsAt, resets > now else { return nil }
             let window = AntigravityTrackedWindow(resetsAt: resets, maxPercent: bucket.usedPercent)
             let at = resets.addingTimeInterval(60)
-            return shouldAutoWarm(prefs: prefs, group: group.id, window: window, history: history, now: at, calendar: calendar) ? resets : nil
+            return shouldAutoWarm(prefs: prefs, group: group.id, window: window, history: history,
+                                  accountId: usage.accountId, now: at, calendar: calendar) ? resets : nil
         }.min()
     }
 
@@ -188,6 +260,10 @@ final class AntigravityWarmer {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var started = false
     @ObservationIgnored private let defaults: UserDefaults
+    /// Test seam overriding `warm(groups:trigger:)` invocations from `tick(now:)`.
+    @ObservationIgnored var warmRunnerForTesting: ((_ groups: Set<String>, _ trigger: String) async -> [AntigravityWarmResult])?
+
+    var trackedWindows: [String: AntigravityTrackedWindow] { windows }
 
     private static let prefsKey = "antigravityWindowWarmer.prefs"
     private static let historyKey = "antigravityWindowWarmer.history"
@@ -253,13 +329,16 @@ final class AntigravityWarmer {
 
     // MARK: Tracking and the timer
 
-    /// Remembers each running 5-hour window and its highest reading, so the
-    /// reset can be auto-warmed after a window the user really used.
+    /// Remembers each running 5-hour window and its highest reading, scoped per
+    /// account (`"<accountId>:<groupId>"` when known), so switching accounts never
+    /// overwrites another account's tracked window or triggers an auto-warm on
+    /// the wrong account.
     func track(_ usage: AntigravityUsage, now: Date = Date()) {
         var changed = false
         for group in usage.groups {
             guard !group.isFiveHourIdle(now: now), let bucket = group.fiveHour, let resets = bucket.resetsAt, resets > now else { continue }
-            var window = windows[group.id]
+            let key = AntigravityWarmRules.windowKey(groupId: group.id, accountId: usage.accountId)
+            var window = windows[key]
             if window == nil || abs(window!.resetsAt.timeIntervalSince(resets)) > 120 {
                 window = AntigravityTrackedWindow(resetsAt: resets, maxPercent: bucket.usedPercent)
                 changed = true
@@ -267,7 +346,7 @@ final class AntigravityWarmer {
                 window!.maxPercent = bucket.usedPercent
                 changed = true
             }
-            windows[group.id] = window
+            windows[key] = window
         }
         if changed { saveWindows() }
     }
@@ -279,28 +358,56 @@ final class AntigravityWarmer {
     /// Runs the schedule and auto-warm while this Mac is awake. A scheduled
     /// warm missed during sleep runs on wake within 30 minutes; a reset
     /// missed by more than 10 minutes is not warmed late.
+    ///
+    /// Auto-warm only evaluates windows belonging to the currently active
+    /// signed-in account (`store.antigravityUsage?.accountId`), ignoring bare
+    /// legacy keys and other accounts' tracked windows so switching accounts
+    /// never auto-warms the wrong account.
     func tick(now: Date = Date()) async {
         guard let store, !isWarming else { return }
         if let usage = store.antigravityUsage { track(usage, now: now) }
+        let activeAccountId = store.antigravityUsage?.accountId.flatMap { $0.isEmpty ? nil : $0 }
 
         var due: [String: String] = [:]   // group → trigger
         if let slot = prefs.schedule.dueSlot(at: now), defaults.string(forKey: Self.lastSlotKey) != slot {
             defaults.set(slot, forKey: Self.lastSlotKey)
             for group in prefs.groups { due[group] = "scheduled" }
         }
-        for (group, window) in windows where now.timeIntervalSince(window.resetsAt) >= 60 {
-            // Decided once per reset, whatever the answer.
-            windows[group] = nil
-            saveWindows()
-            if due[group] == nil,
-               AntigravityWarmRules.shouldAutoWarm(prefs: prefs, group: group, window: window, history: history, now: now) {
-                due[group] = "auto"
+        var windowsChanged = false
+        for (key, window) in Array(windows) {
+            let parsed = AntigravityWarmRules.parseWindowKey(key)
+            if parsed.accountId == activeAccountId {
+                guard now.timeIntervalSince(window.resetsAt) >= 60 else { continue }
+                // Decided once per reset, whatever the answer.
+                windows[key] = nil
+                windowsChanged = true
+                if due[parsed.groupId] == nil,
+                   AntigravityWarmRules.shouldAutoWarm(
+                       prefs: prefs,
+                       group: parsed.groupId,
+                       window: window,
+                       history: history,
+                       accountId: activeAccountId,
+                       now: now
+                   ) {
+                    due[parsed.groupId] = "auto"
+                }
+            } else if now.timeIntervalSince(window.resetsAt) > 10 * 60 {
+                // Prune expired windows for inactive accounts or legacy bare keys
+                // without ever triggering an auto-warm on the active account.
+                windows[key] = nil
+                windowsChanged = true
             }
         }
+        if windowsChanged { saveWindows() }
         guard !due.isEmpty else { return }
         for trigger in Set(due.values).sorted() {
             let groups = Set(due.filter { $0.value == trigger }.keys)
-            _ = await warm(groups: groups, trigger: trigger)
+            if let warmRunnerForTesting {
+                _ = await warmRunnerForTesting(groups, trigger)
+            } else {
+                _ = await warm(groups: groups, trigger: trigger)
+            }
         }
     }
 
@@ -326,38 +433,46 @@ final class AntigravityWarmer {
 
         await store.refreshAntigravity()
         guard let usage = store.antigravityUsage, now().timeIntervalSince(usage.fetchedAt) < 120 else {
+            let currentAccountId = store.antigravityUsage?.accountId
             return record(groups.sorted().map {
-                result(trigger: trigger, group: $0, name: $0, outcome: "skipped", reason: "usage_unavailable", detail: store.antigravityError)
+                result(trigger: trigger, group: $0, name: $0, outcome: "skipped", reason: "usage_unavailable",
+                       detail: store.antigravityError, accountId: currentAccountId)
             })
         }
+        let activeAccountId = usage.accountId
         var results: [AntigravityWarmResult] = []
         var sent: [String] = []
         for group in usage.groups where groups.contains(group.id) {
             if group.isWeeklyFull {
-                results.append(result(trigger: trigger, group: group.id, name: group.name, outcome: "skipped", reason: "weekly_full"))
+                results.append(result(trigger: trigger, group: group.id, name: group.name, outcome: "skipped",
+                                      reason: "weekly_full", accountId: activeAccountId))
                 continue
             }
             if !group.isFiveHourIdle(now: now()) {
-                var skipped = result(trigger: trigger, group: group.id, name: group.name, outcome: "skipped", reason: "window_running")
+                var skipped = result(trigger: trigger, group: group.id, name: group.name, outcome: "skipped",
+                                     reason: "window_running", accountId: activeAccountId)
                 skipped.resetsAt = group.fiveHour?.resetsAt
                 results.append(skipped)
                 continue
             }
             guard let agy = agyPath else {
-                results.append(result(trigger: trigger, group: group.id, name: group.name, outcome: "failed", reason: "agy_not_found"))
+                results.append(result(trigger: trigger, group: group.id, name: group.name, outcome: "failed",
+                                      reason: "agy_not_found", accountId: activeAccountId))
                 continue
             }
             guard let model = await model(for: group, agy: agy) else {
-                results.append(result(trigger: trigger, group: group.id, name: group.name, outcome: "failed", reason: "no_model"))
+                results.append(result(trigger: trigger, group: group.id, name: group.name, outcome: "failed",
+                                      reason: "no_model", accountId: activeAccountId))
                 continue
             }
             let outcome = await Self.send(agy: agy, model: model)
             if outcome.ok {
                 sent.append(group.id)
-                results.append(result(trigger: trigger, group: group.id, name: group.name, outcome: "started", reason: nil))
+                results.append(result(trigger: trigger, group: group.id, name: group.name, outcome: "started",
+                                      reason: nil, accountId: activeAccountId))
             } else {
                 results.append(result(trigger: trigger, group: group.id, name: group.name, outcome: "failed",
-                                      reason: outcome.reason, detail: outcome.detail))
+                                      reason: outcome.reason, detail: outcome.detail, accountId: activeAccountId))
             }
         }
         if !sent.isEmpty {
@@ -372,15 +487,33 @@ final class AntigravityWarmer {
                 } else {
                     results[index] = AntigravityWarmResult(
                         at: results[index].at, trigger: trigger, group: results[index].group,
-                        groupName: results[index].groupName, outcome: "started", reason: "no_window_yet", detail: nil)
+                        groupName: results[index].groupName, outcome: "started", reason: "no_window_yet",
+                        detail: nil, accountId: after?.accountId ?? activeAccountId)
                 }
             }
         }
         return record(results)
     }
 
-    private func result(trigger: String, group: String, name: String, outcome: String, reason: String?, detail: String? = nil) -> AntigravityWarmResult {
-        AntigravityWarmResult(at: Date(), trigger: trigger, group: group, groupName: name, outcome: outcome, reason: reason, detail: detail)
+    private func result(
+        trigger: String,
+        group: String,
+        name: String,
+        outcome: String,
+        reason: String?,
+        detail: String? = nil,
+        accountId: String? = nil
+    ) -> AntigravityWarmResult {
+        AntigravityWarmResult(
+            at: Date(),
+            trigger: trigger,
+            group: group,
+            groupName: name,
+            outcome: outcome,
+            reason: reason,
+            detail: detail,
+            accountId: accountId
+        )
     }
 
     private func record(_ results: [AntigravityWarmResult]) -> [AntigravityWarmResult] {
