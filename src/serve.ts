@@ -12,6 +12,7 @@ import { SERVE_HYDRATION_ENV } from './usage-aggregator.js'
 import { suppressProjectFilterWarnings } from './project-filter-warnings.js'
 import { isPathBlocked } from './sqlite.js'
 import { codexSessionIndexFingerprint } from './codex-session-index.js'
+import { antigravityAccountsFingerprint } from './antigravity-accounts.js'
 
 // ---------------------------------------------------------------------------
 // codeburn serve --stdio: a resident query server for the desktop app.
@@ -219,7 +220,7 @@ const SERVE_OPTIONS: Readonly<Record<string, Readonly<Record<string, ServeOption
     '--format': 'value', '--scope': 'value', '--provider': 'value', '--project': 'value',
     '--exclude': 'value', '--period': 'value', '--day': 'value', '--from': 'value',
     '--to': 'value', '--days': 'value', '--no-optimize': 'flag', '--no-timeline': 'flag',
-    '--claude-config-source': 'value',
+    '--claude-config-source': 'value', '--antigravity-account': 'value',
   },
   overview: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
@@ -266,7 +267,7 @@ const SERVE_OPTIONS: Readonly<Record<string, Readonly<Record<string, ServeOption
     '--project': 'value', '--exclude': 'value',
   },
   limits: {
-    '--format': 'value', '--devices': 'flag', '--retry-failed': 'flag', '--provider': 'value',
+    '--format': 'value', '--devices': 'flag', '--retry-failed': 'flag', '--provider': 'value', '--account': 'value',
   },
 }
 
@@ -457,6 +458,27 @@ async function getConfigFingerprint(): Promise<string | null> {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return `${path}\u0000missing\u0000codex-names:${names}`
     return null
   }
+}
+
+/// Request-scoped fingerprint layered on top of `getConfigFingerprint()`.
+/// `status` queries that surface `antigravityAccounts` or filter by
+/// `--antigravity-account` read `$CODEBURN_CACHE_DIR/antigravity-accounts.json`,
+/// `antigravity-account-timeline.jsonl`, and `antigravity-limit-readings.jsonl`
+/// — none of which live under watched session roots. Including their
+/// fingerprint here ensures `status` never replays stale account lists or
+/// attribution while leaving unrelated commands cached.
+async function getRequestFingerprint(args: string[], baseFingerprint: string | null): Promise<string | null> {
+  if (baseFingerprint === null) return null
+  if (args[0] === 'status') {
+    const provider = readServeOption(args, '--provider') ?? 'all'
+    const antigravityAccount = readServeOption(args, '--antigravity-account')
+    if (provider === 'all' || provider === 'antigravity' || antigravityAccount !== undefined) {
+      const agFp = await antigravityAccountsFingerprint()
+      if (agFp === null) return null
+      return `${baseFingerprint}\u0000ag:${agFp}`
+    }
+  }
+  return baseFingerprint
 }
 
 /// Watch every provider's probe roots (the same paths codeburn doctor reports
@@ -807,8 +829,8 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
           startProgressKeepalive()
           const startedAt = Date.now()
           try {
+            const fingerprint = await getRequestFingerprint(args, await getConfigFingerprint())
             const { output, code } = await runCaptured(buildProgram, args, beat)
-            const fingerprint = await getConfigFingerprint()
             // Memoized so the poll that follows the fill answers instantly with
             // the converged payload instead of re-deriving it.
             if (code === 0 && fingerprint !== null) {
@@ -874,12 +896,13 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
       // an old result look current.
       if (configFingerprint === null) outputMemo.clear()
 
+      const requestFingerprint = await getRequestFingerprint(request.args, configFingerprint)
       const memoKey = outputMemoKey(request.args)
       const memoizable = !NEVER_MEMOIZED.has(request.args[0] ?? '')
       const memoHit = memoizable ? outputMemo.get(memoKey) : undefined
       if (
-        configFingerprint !== null
-        && memoHit?.configFingerprint === configFingerprint
+        requestFingerprint !== null
+        && memoHit?.configFingerprint === requestFingerprint
         && Date.now() - memoHit.createdAt < OUTPUT_MEMO_CAP_MS
         && rootReuseValidation?.(memoHit.validatedFrom) === 'clean'
       ) {
@@ -943,8 +966,8 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
           // remaining deferral is the cold first paint, counted right here.
           // Any future debounce must either be bypassed in serve too or
           // surface a count like `deferredFiles` for this gate.
-          if (configFingerprint !== null && deferredFiles === 0 && memoizable) {
-            outputMemo.set(memoKey, createOutputMemoEntry(parseStartedAt, Date.now(), output, configFingerprint, generation))
+          if (requestFingerprint !== null && deferredFiles === 0 && memoizable) {
+            outputMemo.set(memoKey, createOutputMemoEntry(parseStartedAt, Date.now(), output, requestFingerprint, generation))
           }
           if (outputMemo.size > 32) {
             const oldest = [...outputMemo.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0]

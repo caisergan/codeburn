@@ -403,6 +403,22 @@ export type DateRange = {
   end: Date
 }
 
+export type AntigravityAccountSelectorOption = {
+  id: string
+  email?: string
+  label: string
+  plan?: string | null
+  lastSeenAt?: string | null
+  active: boolean
+  isLegacy?: boolean
+}
+
+export type AntigravityAccountSelector = {
+  activeId: string | null
+  selectedId: string | null
+  options: AntigravityAccountSelectorOption[]
+}
+
 export const CATEGORY_LABELS: Record<TaskCategory, string> = {
   coding: 'Coding',
   debugging: 'Debugging',

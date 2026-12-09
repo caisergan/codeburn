@@ -53,6 +53,7 @@ import {
   runAgyStatusLineHook,
   uninstallAntigravityStatusLineHook,
 } from './antigravity-statusline.js'
+import { antigravityAccountsFingerprint } from './antigravity-accounts.js'
 import { getProjectLinksConfigHash, knownOriginKeys, originRepoName, projectLinkFolder, setProjectLinks } from './git-origin.js'
 import { clearPlan, readConfig, readPlan, readPlans, saveConfig, savePlan, getConfigFilePath, setIncludeGatewayInTotals, gatewayIncludedInTotals, type CodeburnConfig, type Plan, type PlanId, type PlanProvider } from './config.js'
 import { clampResetDay, copilotCreditsNote, getPlanUsageOrNull, getPlanUsages, type PlanUsage } from './plan-usage.js'
@@ -1208,6 +1209,7 @@ program
   .option('--no-optimize', 'Skip optimize findings (menubar-json only, faster)')
   .option('--no-timeline', 'Skip the granular timeline (menubar-json only, faster)')
   .addOption(new Option('--claude-config-source <id>').hideHelp())
+  .option('--antigravity-account <id>', 'Filter Antigravity usage to a single tracked account id (or "legacy")')
   .action(async (opts) => {
     assertFormat(opts.format, ['terminal', 'menubar-json', 'json'], 'status')
     assertScope(opts.scope, ['local', 'combined'], 'status')
@@ -1237,6 +1239,18 @@ program
     // config's Claude data).
     if (opts.claudeConfigSource && opts.provider !== 'all' && opts.provider !== 'claude') {
       process.stderr.write(`error: --claude-config-source cannot be combined with --provider ${opts.provider} (a Claude config scopes Claude usage only)\n`)
+      process.exit(1)
+    }
+    if (opts.scope === 'combined' && opts.antigravityAccount) {
+      process.stderr.write('error: --scope combined cannot be combined with --antigravity-account\n')
+      process.exit(1)
+    }
+    if (opts.antigravityAccount && opts.claudeConfigSource) {
+      process.stderr.write('error: --antigravity-account cannot be combined with --claude-config-source\n')
+      process.exit(1)
+    }
+    if (opts.antigravityAccount && opts.provider !== 'all' && opts.provider !== 'antigravity') {
+      process.stderr.write(`error: --antigravity-account cannot be combined with --provider ${opts.provider} (an Antigravity account scopes Antigravity usage only)\n`)
       process.exit(1)
     }
     if (opts.scope === 'combined' && (opts.provider !== 'all' || opts.project.length > 0 || opts.exclude.length > 0)) {
@@ -1276,6 +1290,7 @@ program
         optimize: opts.optimize !== false,
         timeline: opts.timeline !== false,
         claudeConfigSourceId: opts.claudeConfigSource ?? null,
+        antigravityAccountId: opts.antigravityAccount ?? null,
       }
       // The selector renders source labels/options derived from ordered Claude
       // roots, including idle sources. Config order can change those labels
@@ -1285,6 +1300,10 @@ program
         configDirs: await getClaudeConfigDirs(),
         desktopSessionDirs: getDesktopSessionsDirs(),
       }
+      const tracksAntigravityAccounts = pf === 'all' || pf === 'antigravity' || Boolean(opts.antigravityAccount)
+      const antigravityAccountsState = tracksAntigravityAccounts
+        ? await antigravityAccountsFingerprint()
+        : null
       const queryKey = JSON.stringify({
         start: periodInfo.range.start.toISOString(),
         end: periodInfo.range.end.toISOString(),
@@ -1292,6 +1311,7 @@ program
         ...queryScope,
         days: daysSelection ? [...daysSelection.days].sort() : undefined,
         claudeSourceTopology,
+        antigravityAccountsState,
         // Changes what a --project path selects.
         exactProject: program.opts<{ exactProject?: boolean }>().exactProject === true,
         // Mirrors parser.ts's cacheKey: pricing-affecting config must
@@ -1353,7 +1373,9 @@ program
       // next filesystem event or the 5-minute memo cap. One-shot invocations
       // (a terminal run, the menubar's spawn fallback) keep the snapshot and
       // its debounce exactly as before.
-      const useSnapshot = !queryScope.optimize && process.env[SERVE_HYDRATION_ENV] !== '1'
+      const useSnapshot = !queryScope.optimize
+        && process.env[SERVE_HYDRATION_ENV] !== '1'
+        && (!tracksAntigravityAccounts || antigravityAccountsState !== null)
       const corpus = useSnapshot ? await computeCorpusFingerprint(pf) : null
       const snapshot = corpus ? await loadStatusSnapshot(corpus.hash, queryKey, STATUS_SNAPSHOT_SEMANTIC_KEY) : null
       const payload = (snapshot ?? await buildMenubarPayloadForRange(periodInfo, {
@@ -3379,6 +3401,7 @@ program
   .description('Claude or Antigravity 5-hour sessions and weeks: spend at API prices against limit use (reads the menubar\'s limit readings; no network calls without --devices)')
   .option('--format <format>', 'Output format: table, json', 'table')
   .option('--provider <provider>', 'Provider: claude, antigravity (one report per quota group)', 'claude')
+  .option('--account <id>', 'Antigravity account id (or "legacy") when --provider antigravity')
   .option('--devices', 'First fetch the latest Claude spend from paired devices (network); otherwise their cached data is used')
   .option('--retry-failed', 'With --devices: also ask devices whose last attempt failed, without waiting out the retry backoff')
   .action(async (opts) => {
@@ -3388,16 +3411,38 @@ program
       process.exitCode = 1
       return
     }
+    if (opts.account && opts.provider !== 'antigravity') {
+      process.stderr.write('codeburn limits: --account is only supported with --provider antigravity\n')
+      process.exitCode = 1
+      return
+    }
     const { buildLimitsReport, renderLimitsTable } = await import('./claude-limits-report.js')
     await loadPricing()
     if (opts.provider === 'antigravity') {
       const { buildAntigravityLimitsReport } = await import('./antigravity-limits.js')
-      const report = await buildAntigravityLimitsReport(new Date())
+      const report = await buildAntigravityLimitsReport(new Date(), {
+        ...(opts.account ? { accountId: opts.account } : {}),
+      })
       if (opts.format === 'json') {
         process.stdout.write(JSON.stringify(report, null, 2) + '\n')
         return
       }
-      const parts: string[] = [`Antigravity${report.plan ? ` · ${report.plan}` : ''}`]
+      const selectedAccount = report.accountId
+        ? report.accounts?.find(a => a.id === report.accountId)
+        : undefined
+      const accountLabel = selectedAccount
+        ? (selectedAccount.label || selectedAccount.email || selectedAccount.id)
+        : (report.accountId ?? undefined)
+      const headerParts = ['Antigravity']
+      if (accountLabel) headerParts.push(accountLabel)
+      if (report.plan) headerParts.push(report.plan)
+      const parts: string[] = [headerParts.join(' · ')]
+      if (report.accounts && report.accounts.length > 1) {
+        const others = report.accounts
+          .filter(a => a.id !== report.accountId)
+          .map(a => `${a.label || a.email || a.id} (${a.id})`)
+        if (others.length > 0) parts.push(`Other accounts: ${others.join(', ')}`)
+      }
       for (const group of report.groups) parts.push('', `== ${group.name} ==`, await renderLimitsTable(group.report))
       process.stdout.write(parts.join('\n') + '\n')
       return
