@@ -873,6 +873,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "Warm sent on %@. The new window isn't showing yet.";
 "A 5-hour window is already running, so nothing was sent" = "A 5-hour window is already running, so nothing was sent";
 "The weekly limit is used up, so nothing was sent" = "The weekly limit is used up, so nothing was sent";
+"The signed-in Antigravity account changed, so nothing was sent" = "The signed-in Antigravity account changed, so nothing was sent";
 "Couldn't read Claude usage on %@, so nothing was sent" = "Couldn't read Claude usage on %@, so nothing was sent";
 "Claude Code isn't installed there" = "Claude Code isn't installed there";
 "Claude Code didn't answer" = "Claude Code didn't answer";

@@ -70,6 +70,45 @@ struct DataClient {
             return try await hook(provider, bypassResident)
         }
 #endif
+        let payload = try await fetchPayload(
+            period: period,
+            day: day,
+            days: days,
+            provider: provider,
+            includeOptimize: includeOptimize,
+            scope: scope,
+            claudeConfigSourceId: claudeConfigSourceId,
+            antigravityAccountId: antigravityAccountId
+        ) { subcommand in
+            try await runCLI(
+                subcommand: subcommand,
+                bypassResident: bypassResident,
+                qualityOfService: qualityOfService
+            )
+        }
+        await warmth.markWarm()
+        return payload
+    }
+
+    static func isUnsupportedAntigravityAccountOption(_ result: ProcessResult) -> Bool {
+        guard result.exitCode != 0 else { return false }
+        let lower = result.stderr.lowercased()
+        return lower.contains("--antigravity-account") || lower.contains("unknown option")
+    }
+
+    /// Testable seam for `fetch(...)` including older-CLI fallback when
+    /// `--antigravity-account` is rejected by an older `codeburn` binary.
+    static func fetchPayload(
+        period: Period,
+        day: String? = nil,
+        days: Set<String> = [],
+        provider: ProviderFilter,
+        includeOptimize: Bool,
+        scope: MenubarScope = .local,
+        claudeConfigSourceId: String? = nil,
+        antigravityAccountId: String? = nil,
+        run: ([String]) async throws -> ProcessResult
+    ) async throws -> MenubarPayload {
         let subcommand = statusSubcommand(
             period: period,
             day: day,
@@ -80,18 +119,27 @@ struct DataClient {
             claudeConfigSourceId: claudeConfigSourceId,
             antigravityAccountId: antigravityAccountId
         )
-        let result = try await runCLI(
-            subcommand: subcommand,
-            bypassResident: bypassResident,
-            qualityOfService: qualityOfService
-        )
+        var result = try await run(subcommand)
+        if result.exitCode != 0,
+           subcommand.contains("--antigravity-account"),
+           isUnsupportedAntigravityAccountOption(result) {
+            let fallback = statusSubcommand(
+                period: period,
+                day: day,
+                days: days,
+                provider: provider,
+                includeOptimize: includeOptimize,
+                scope: scope,
+                claudeConfigSourceId: claudeConfigSourceId,
+                antigravityAccountId: nil
+            )
+            result = try await run(fallback)
+        }
         guard result.exitCode == 0 else {
             throw DataClientError.nonZeroExit(code: result.exitCode, stderr: result.stderr)
         }
         do {
-            let payload = try JSONDecoder().decode(MenubarPayload.self, from: result.stdout)
-            await warmth.markWarm()
-            return payload
+            return try JSONDecoder().decode(MenubarPayload.self, from: result.stdout)
         } catch {
             let snippet = String(decoding: result.stdout.prefix(2048), as: UTF8.self)
             throw DataClientError.decode(CLIDecodeFailure(

@@ -54,18 +54,37 @@ final class AntigravityAuthMonitor: @unchecked Sendable {
             || filename.hasPrefix("app_storage.json.")
     }
 
+    deinit {
+        stop()
+    }
+
     func start(paths: [String] = AntigravityAuthMonitor.watchedDirectories()) {
+        var streamsToRelease: [FSEventStreamRef] = []
+        defer {
+            for old in streamsToRelease {
+                Self.tearDownStream(old)
+            }
+        }
         lock.lock()
         defer { lock.unlock() }
         let existing = paths.filter { FileManager.default.fileExists(atPath: $0) }
         guard !existing.isEmpty, existing != watchedPaths || stream == nil else { return }
-        stopLocked()
+        if let previous = detachStreamLocked() {
+            streamsToRelease.append(previous)
+        }
 
         var context = FSEventStreamContext(
             version: 0,
             info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            retain: { raw in
+                guard let raw else { return nil }
+                _ = Unmanaged<AntigravityAuthMonitor>.fromOpaque(raw).retain()
+                return raw
+            },
+            release: { raw in
+                guard let raw else { return }
+                Unmanaged<AntigravityAuthMonitor>.fromOpaque(raw).release()
+            },
             copyDescription: nil
         )
         let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
@@ -101,8 +120,7 @@ final class AntigravityAuthMonitor: @unchecked Sendable {
         ) else { return }
         FSEventStreamSetDispatchQueue(created, queue)
         guard FSEventStreamStart(created) else {
-            FSEventStreamInvalidate(created)
-            FSEventStreamRelease(created)
+            streamsToRelease.append(created)
             return
         }
         stream = created
@@ -111,8 +129,9 @@ final class AntigravityAuthMonitor: @unchecked Sendable {
 
     func stop() {
         lock.lock()
-        defer { lock.unlock() }
-        stopLocked()
+        let streamToRelease = detachStreamLocked()
+        lock.unlock()
+        Self.tearDownStream(streamToRelease)
     }
 
     private func notify(path: String, at date: Date) {
@@ -122,13 +141,18 @@ final class AntigravityAuthMonitor: @unchecked Sendable {
         callback?(path, date)
     }
 
-    private func stopLocked() {
+    private func detachStreamLocked() -> FSEventStreamRef? {
+        let current = stream
+        stream = nil
+        watchedPaths = []
+        return current
+    }
+
+    private static func tearDownStream(_ stream: FSEventStreamRef?) {
         guard let stream else { return }
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
-        self.stream = nil
-        watchedPaths = []
     }
 }
 
@@ -142,6 +166,8 @@ actor AntigravityActivityAttributor {
     private var lastHandledByPath: [String: Date] = [:]
     private var inFlight = false
     private var reconcileInFlight = false
+    private var reconcilePending: (source: String, at: Date)?
+    private var reconcilePendingWaiters: [CheckedContinuation<Bool, Never>] = []
     private var pendingEvent: (path: String, at: Date)?
 
     init(
@@ -152,6 +178,16 @@ actor AntigravityActivityAttributor {
     ) {
         self.minIntervalPerPath = minIntervalPerPath
         self.detectAccount = detectAccount
+    }
+
+    private static func reconcileSourcePriority(_ source: String) -> Int {
+        switch source {
+        case "auth": return 4
+        case "wake": return 3
+        case "view": return 2
+        case "activation": return 1
+        default: return 0
+        }
     }
 
     func handleFileWrite(
@@ -186,23 +222,56 @@ actor AntigravityActivityAttributor {
         inFlight = false
     }
 
-    /// Runs a single fast local account check (`detectActiveAccountEmail`, ~10ms,
-    /// zero network) and reconciles the store if the active account changed,
-    /// signed back in from `.noCredentials`, or signed out from `.loaded`.
+    /// Runs a fast local account check (`detectActiveAccountEmail`, ~10ms, zero
+    /// network) and reconciles the store if the active account changed, signed
+    /// back in from `.noCredentials`, or signed out while active/loading/failing.
+    /// Concurrent callers coalesce into one follow-up pass (keeping the highest-
+    /// priority source) so auth-change events are never silently dropped.
     /// Returns `true` when the caller should immediately refresh live quota.
     func reconcileActiveAccount(
         source: String,
         at: Date,
         store: AppStore
     ) async -> Bool {
-        guard !reconcileInFlight else { return false }
+        if reconcileInFlight {
+            if let existing = reconcilePending {
+                let winningSource = Self.reconcileSourcePriority(source) >= Self.reconcileSourcePriority(existing.source)
+                    ? source
+                    : existing.source
+                reconcilePending = (source: winningSource, at: max(existing.at, at))
+            } else {
+                reconcilePending = (source: source, at: at)
+            }
+            return await withCheckedContinuation { continuation in
+                reconcilePendingWaiters.append(continuation)
+            }
+        }
         reconcileInFlight = true
-        defer { reconcileInFlight = false }
+        var anyChanged = await runReconcilePass(source: source, at: at, store: store)
+        while let next = reconcilePending {
+            reconcilePending = nil
+            let waiters = reconcilePendingWaiters
+            reconcilePendingWaiters.removeAll()
+            let passChanged = await runReconcilePass(source: next.source, at: next.at, store: store)
+            anyChanged = anyChanged || passChanged
+            for waiter in waiters {
+                waiter.resume(returning: passChanged)
+            }
+        }
+        reconcileInFlight = false
+        return anyChanged
+    }
 
+    private func runReconcilePass(
+        source: String,
+        at: Date,
+        store: AppStore
+    ) async -> Bool {
         let state = await MainActor.run {
             (
                 loadState: store.antigravityLoadState,
                 activeId: store.activeAntigravityAccountId,
+                hasLiveUsage: store.antigravityUsage != nil,
                 accountStore: store.antigravityAccountStore
             )
         }
@@ -210,8 +279,15 @@ actor AntigravityActivityAttributor {
 
         guard let detected = await detectAccount() else {
             // No Keychain/local sign-in found: if the store still believes it's
-            // loaded, refresh so it transitions cleanly to `.noCredentials`.
-            return state.loadState == .loaded
+            // active, loading, transiently failing, or holding live usage,
+            // refresh so it transitions cleanly to `.noCredentials`.
+            if state.hasLiveUsage { return true }
+            switch state.loadState {
+            case .loaded, .loading, .transientFailure:
+                return true
+            case .notBootstrapped, .dormant, .bootstrapping, .noCredentials, .failed, .terminalFailure:
+                return false
+            }
         }
 
         guard let observedId = await state.accountStore.recordActivityObservation(
@@ -1202,6 +1278,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         }
     }
 
+    /// Pure decision helper for whether opening the popover or Antigravity Plan
+    /// should trigger a live quota fetch after local account reconciliation.
+    static func shouldRefreshAntigravityForViewing(
+        accountChanged: Bool,
+        loadState: SubscriptionLoadState,
+        hasLiveUsage: Bool,
+        lastRefreshAt: Date?,
+        now: Date
+    ) -> Bool {
+        if loadState == .notBootstrapped { return false }
+        if accountChanged { return true }
+        // Manual-cadence launch can leave Antigravity `.dormant` even when a
+        // persisted accounts registry exists; viewing Plan must bootstrap it
+        // instead of stalling on "Loading Antigravity quota...".
+        if loadState == .dormant && !hasLiveUsage { return true }
+        return hasLiveUsage
+            && now.timeIntervalSince(lastRefreshAt ?? .distantPast) >= interactiveQuotaRefreshFloorSeconds
+    }
+
     /// Reads Antigravity quota when someone looks at it (the popover opening,
     /// the Antigravity tab appearing), at most once per 30 seconds — UNLESS a
     /// fast local Keychain/server check detects an account switch or sign-in
@@ -1210,8 +1305,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
     func refreshAntigravityForViewingIfDue(now: Date = Date()) {
         guard store.antigravityLoadState != .notBootstrapped else { return }
         antigravityAuthMonitor.start()
-        let dueByAge = store.antigravityUsage != nil
-            && now.timeIntervalSince(lastAntigravityRefreshAt ?? .distantPast) >= interactiveQuotaRefreshFloorSeconds
         Task { [weak self] in
             guard let self else { return }
             let changed = await self.antigravityActivityAttributor.reconcileActiveAccount(
@@ -1219,13 +1312,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
                 at: now,
                 store: self.store
             )
-            if changed {
-                self.lastAntigravityRefreshAt = Date()
-                _ = await self.store.refreshAntigravityReportingSuccess()
-                return
-            }
-            guard dueByAge else { return }
-            self.lastAntigravityRefreshAt = Date()
+            // Re-evaluate age & dormant state AFTER reconciliation so concurrent
+            // popoverDidShow / handleButtonClick / Plan.task callers never stack
+            // duplicate refreshes.
+            let checkNow = Date()
+            guard Self.shouldRefreshAntigravityForViewing(
+                accountChanged: changed,
+                loadState: self.store.antigravityLoadState,
+                hasLiveUsage: self.store.antigravityUsage != nil,
+                lastRefreshAt: self.lastAntigravityRefreshAt,
+                now: checkNow
+            ) else { return }
+            self.lastAntigravityRefreshAt = checkNow
             _ = await self.store.refreshAntigravityReportingSuccess()
         }
     }
@@ -1353,22 +1451,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         Task { [store] in _ = await store.refreshAntigravityReportingSuccess() }
     }
 
+    /// Pure gate for the 60s background Keychain/`ps` account-switch poll:
+    /// skipped on Manual cadence and skipped when Antigravity has neither been
+    /// observed/connected nor installed on this Mac.
+    static func shouldRunAntigravityAccountSwitchCheck(
+        cadence: SubscriptionRefreshCadence,
+        loadState: SubscriptionLoadState,
+        hasLiveUsage: Bool,
+        hasObservedAccounts: Bool,
+        hasInstalledAntigravity: Bool,
+        lastCheckAt: Date?,
+        now: Date
+    ) -> Bool {
+        guard cadence != .manual else { return false }
+        guard loadState != .notBootstrapped else { return false }
+        guard hasLiveUsage || hasObservedAccounts || hasInstalledAntigravity else { return false }
+        let shouldWatch: Bool = {
+            if hasLiveUsage || hasObservedAccounts { return true }
+            if case .noCredentials = loadState { return true }
+            return false
+        }()
+        guard shouldWatch else { return false }
+        return now.timeIntervalSince(lastCheckAt ?? .distantPast) >= antigravityAccountCheckIntervalSeconds
+    }
+
     /// Periodic (~60s when awake) lightweight local Keychain check so account
     /// switches via `agy` or browser (or recovery from transient `.noCredentials`
     /// mid-sign-out) are picked up automatically even without Application Support
     /// FSEvents or manual Reconnect.
     private func runAntigravityAccountSwitchCheckIfDue(now: Date = Date()) {
         antigravityAuthMonitor.start()
-        guard store.antigravityLoadState != .notBootstrapped else { return }
-        let shouldWatch: Bool = {
-            if store.antigravityUsage != nil || !store.antigravityAccountsRegistry.accounts.isEmpty {
-                return true
-            }
-            if case .noCredentials = store.antigravityLoadState { return true }
-            return false
-        }()
-        guard shouldWatch else { return }
-        guard now.timeIntervalSince(lastAntigravityAccountCheckAt ?? .distantPast) >= antigravityAccountCheckIntervalSeconds else { return }
+        let hasInstalledAntigravity = !AntigravityInstall.oauthBinaryPaths().isEmpty
+            || !AntigravityActivity.watchedDirectories().isEmpty
+            || !AntigravityAuthMonitor.watchedDirectories().isEmpty
+        guard Self.shouldRunAntigravityAccountSwitchCheck(
+            cadence: SubscriptionRefreshCadence.current,
+            loadState: store.antigravityLoadState,
+            hasLiveUsage: store.antigravityUsage != nil,
+            hasObservedAccounts: !store.antigravityAccountsRegistry.accounts.isEmpty,
+            hasInstalledAntigravity: hasInstalledAntigravity,
+            lastCheckAt: lastAntigravityAccountCheckAt,
+            now: now
+        ) else { return }
         lastAntigravityAccountCheckAt = now
         reconcileAntigravityAccountIfChanged(source: "poll", at: now)
     }

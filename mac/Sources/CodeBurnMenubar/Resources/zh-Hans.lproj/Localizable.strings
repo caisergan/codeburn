@@ -864,6 +864,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "已在 %@ 上发送预热。新窗口尚未显示。";
 "A 5-hour window is already running, so nothing was sent" = "5 小时窗口已在运行，因此未发送任何内容";
 "The weekly limit is used up, so nothing was sent" = "每周额度已用完，因此未发送任何内容";
+"The signed-in Antigravity account changed, so nothing was sent" = "已登录的 Antigravity 账号已更改，因此未发送任何内容";
 "Couldn't read Claude usage on %@, so nothing was sent" = "无法读取 %@ 上的 Claude 用量，因此未发送任何内容";
 "Claude Code isn't installed there" = "那里未安装 Claude Code";
 "Claude Code didn't answer" = "Claude Code 没有响应";

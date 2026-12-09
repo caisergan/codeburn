@@ -225,6 +225,7 @@ struct AntigravityAccountSelectorOption: Codable, Identifiable, Hashable, Sendab
     let label: String
     let email: String?
     let plan: String?
+    let lastSeenAt: String?
     let active: Bool
     let isLegacy: Bool
 
@@ -233,6 +234,7 @@ struct AntigravityAccountSelectorOption: Codable, Identifiable, Hashable, Sendab
         label: String,
         email: String? = nil,
         plan: String? = nil,
+        lastSeenAt: String? = nil,
         active: Bool = false,
         isLegacy: Bool = false
     ) {
@@ -240,12 +242,13 @@ struct AntigravityAccountSelectorOption: Codable, Identifiable, Hashable, Sendab
         self.label = label
         self.email = email
         self.plan = plan
+        self.lastSeenAt = lastSeenAt
         self.active = active
         self.isLegacy = isLegacy
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, label, email, plan, active, isLegacy
+        case id, label, email, plan, lastSeenAt, active, isLegacy
     }
 
     init(from decoder: Decoder) throws {
@@ -254,6 +257,7 @@ struct AntigravityAccountSelectorOption: Codable, Identifiable, Hashable, Sendab
         label = try c.decode(String.self, forKey: .label)
         email = try c.decodeIfPresent(String.self, forKey: .email)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        lastSeenAt = try c.decodeIfPresent(String.self, forKey: .lastSeenAt)
         active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
         isLegacy = try c.decodeIfPresent(Bool.self, forKey: .isLegacy) ?? false
     }

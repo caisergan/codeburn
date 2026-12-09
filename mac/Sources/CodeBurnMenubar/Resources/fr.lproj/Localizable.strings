@@ -866,6 +866,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "Préchauffage envoyé sur %@. La nouvelle fenêtre n’apparaît pas encore.";
 "A 5-hour window is already running, so nothing was sent" = "Une fenêtre de 5 heures est déjà en cours, rien n’a été envoyé";
 "The weekly limit is used up, so nothing was sent" = "La limite hebdomadaire est atteinte, rien n’a été envoyé";
+"The signed-in Antigravity account changed, so nothing was sent" = "Le compte Antigravity connecté a changé, rien n’a été envoyé";
 "Couldn't read Claude usage on %@, so nothing was sent" = "Impossible de lire l’utilisation de Claude sur %@, rien n’a été envoyé";
 "Claude Code isn't installed there" = "Claude Code n’y est pas installé";
 "Claude Code didn't answer" = "Claude Code n’a pas répondu";

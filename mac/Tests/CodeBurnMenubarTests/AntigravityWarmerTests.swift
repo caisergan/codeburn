@@ -248,4 +248,140 @@ struct AntigravityWarmerTests {
         #expect(triggeredCount == 0)
         #expect(warmer.trackedWindows["gemini"] == nil)
     }
+
+    @MainActor
+    @Test("bare legacy window key never auto-warms while signed out (nil == nil guard) and still prunes after expiry")
+    func legacyBareKeyNeverAutoWarmsWhenSignedOut() async throws {
+        let (defaults, suite) = TestDefaults.make("AntigravityWarmerTests.\(#function)")
+        defer { TestDefaults.forget(suite) }
+
+        let calendar = Calendar.current
+        let legacyReset = calendar.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 15, minute: 0))!
+        let legacyWindows = ["gemini": AntigravityTrackedWindow(resetsAt: legacyReset, maxPercent: 50)]
+        defaults.set(try JSONEncoder().encode(legacyWindows), forKey: "antigravityWindowWarmer.windows")
+
+        let warmer = AntigravityWarmer(defaults: defaults)
+        warmer.update { prefs in
+            prefs.schedule.autoEnabled = true
+            prefs.groups = ["gemini"]
+        }
+
+        let store = AppStore()
+        store.suppressRefreshesForTesting()
+        store.antigravityUsage = nil
+        warmer.store = store
+
+        var triggeredCount = 0
+        warmer.warmRunnerForTesting = { _, _ in
+            triggeredCount += 1
+            return []
+        }
+
+        // Within 1-10m of legacy reset while signed out: MUST NOT match nil == nil.
+        await warmer.tick(now: legacyReset.addingTimeInterval(90))
+        #expect(triggeredCount == 0)
+        #expect(warmer.trackedWindows["gemini"] != nil)
+
+        // Past 10m of legacy reset: pruned cleanly without firing.
+        await warmer.tick(now: legacyReset.addingTimeInterval(11 * 60))
+        #expect(triggeredCount == 0)
+        #expect(warmer.trackedWindows["gemini"] == nil)
+    }
+
+    @MainActor
+    @Test("mid-tick account switch A -> B aborts auto-warm with account_changed and never warms B")
+    func midTickAccountSwitchAbortsWarm() async throws {
+        let (defaults, suite) = TestDefaults.make("AntigravityWarmerTests.\(#function)")
+        defer { TestDefaults.forget(suite) }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codeburn-ag-warmer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let calendar = Calendar.current
+        let resetA = calendar.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 15, minute: 0))!
+        let tickNow = resetA.addingTimeInterval(90)
+
+        let accA = AntigravityAccountIdentity.accountId(forEmail: "alice@example.com")
+        let accB = AntigravityAccountIdentity.accountId(forEmail: "bob@example.com")
+
+        let warmer = AntigravityWarmer(defaults: defaults)
+        warmer.update { prefs in
+            prefs.schedule.autoEnabled = true
+            prefs.groups = ["gemini"]
+        }
+
+        let store = AppStore()
+        store.suppressRefreshesForTesting()
+        store.antigravityAccountStore = AntigravityAccountStore(cacheDir: dir.path)
+        store.antigravityLimitReadingLog = ClaudeLimitReadingLog(
+            path: dir.appendingPathComponent("antigravity-limit-readings.jsonl").path
+        )
+        store.antigravityLoadState = .loaded
+        warmer.store = store
+
+        // Track Account A's running window before reset.
+        let runningA = activeUsage(
+            accountId: accA,
+            email: "alice@example.com",
+            resetsAt: resetA,
+            remainingFraction: 0.45,
+            now: resetA.addingTimeInterval(-1800)
+        )
+        warmer.track(runningA, now: resetA.addingTimeInterval(-1800))
+
+        // At tick time, store still holds Account A (idle), so tick schedules an auto-warm for A,
+        // but during refreshAntigravity() the live fetcher returns Account B!
+        let idleA = AntigravityUsage(
+            details: [],
+            plan: "Google AI Ultra",
+            fetchedAt: tickNow,
+            groups: [
+                AntigravityUsage.Group(
+                    id: "gemini",
+                    name: "Gemini Models",
+                    models: ["Gemini 3.8 Flash"],
+                    fiveHour: .init(remainingFraction: 1.0, resetsAt: nil),
+                    weekly: .init(remainingFraction: 0.9, resetsAt: tickNow.addingTimeInterval(5 * 86_400))
+                ),
+            ],
+            source: .local,
+            accountEmail: "alice@example.com",
+            accountId: accA
+        )
+        let freshB = AntigravityUsage(
+            details: [],
+            plan: "Google AI Pro",
+            fetchedAt: Date(),
+            groups: [
+                AntigravityUsage.Group(
+                    id: "gemini",
+                    name: "Gemini Models",
+                    models: ["Gemini 3.8 Flash"],
+                    fiveHour: .init(remainingFraction: 1.0, resetsAt: nil),
+                    weekly: .init(remainingFraction: 0.9, resetsAt: Date().addingTimeInterval(5 * 86_400))
+                ),
+            ],
+            source: .local,
+            accountEmail: "bob@example.com",
+            accountId: accB
+        )
+        store.antigravityUsage = idleA
+        store.antigravityUsageFetcher = { freshB }
+
+        // Run real tick -> warm(expectedAccountId: accA) without warmRunnerForTesting.
+        await warmer.tick(now: tickNow)
+
+        let entry = try #require(warmer.history.first)
+        #expect(entry.trigger == "auto")
+        #expect(entry.group == "gemini")
+        #expect(entry.outcome == "skipped")
+        #expect(entry.reason == "account_changed")
+        #expect(entry.accountId == accB)
+        #expect(
+            AntigravityWarmer.reasonLabel(entry, withGroup: false)
+                == L("The signed-in Antigravity account changed, so nothing was sent")
+        )
+    }
 }

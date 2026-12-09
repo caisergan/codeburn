@@ -296,6 +296,26 @@ struct AntigravityAccountStoreTests {
         snap = await store.snapshot()
         #expect(snap.accounts.isEmpty)
         #expect(snap.activeAccountId == nil)
+        #expect(snap.removedAccountIds == [aliceId, bobId])
+
+        // Re-removing Alice does not duplicate the tombstone, and "legacy" is never tombstoned.
+        await store.removeAccount(id: aliceId)
+        await store.removeAccount(id: AntigravityAccountIdentity.legacyAccountId)
+        let reloaded = AntigravityAccountStore(cacheDir: dir.path)
+        snap = await reloaded.snapshot()
+        #expect(snap.removedAccountIds == [aliceId, bobId])
+
+        // Signing back into Alice via recordUsage automatically clears Alice's tombstone.
+        _ = await reloaded.recordUsage(sampleUsage(email: "alice@example.com", fetchedAt: Self.t2), at: Self.t2)
+        snap = await reloaded.snapshot()
+        #expect(snap.accounts[aliceId] != nil)
+        #expect(snap.removedAccountIds == [bobId])
+
+        // Observing Bob via recordActivityObservation automatically clears Bob's tombstone.
+        _ = await reloaded.recordActivityObservation(email: "bob@example.com", source: "auth", at: Self.t2)
+        snap = await reloaded.snapshot()
+        #expect(snap.accounts[bobId] != nil)
+        #expect(snap.removedAccountIds == nil)
     }
 
     @Test("decodes exact shared JSON contract with and without fractional seconds")

@@ -94,7 +94,12 @@ final class AppStore {
         didSet { menubarPeriod.persistAsMenubarDefault() }
     }
     private(set) var menubarScope: MenubarScope = MenubarScope.savedMenubarScope() {
-        didSet { menubarScope.persistAsMenubarDefault() }
+        didSet {
+#if DEBUG
+            if refreshSuppressedForTesting { return }
+#endif
+            menubarScope.persistAsMenubarDefault()
+        }
     }
     var selectedInsight: InsightMode = .trend
     var accentPreset: AccentPreset = ThemeState.shared.preset {
@@ -267,10 +272,15 @@ final class AppStore {
         effectiveAntigravityPlanAccountId ?? Self.defaultAntigravityLimitsKey
     }
     @ObservationIgnored private var antigravityLimitsTask: Task<Void, Never>?
+    @ObservationIgnored private var antigravityLimitsInFlightKey: String?
     @ObservationIgnored private var antigravityLimitsFetchedAtByAccount: [String: Date] = [:]
     @ObservationIgnored private var antigravityLimitsGeneration: UInt64 = 0
     /// A CLI without `limits --provider` is asked again only after this.
     @ObservationIgnored private var antigravityLimitsRetryAfter: Date?
+    /// Single-flight live quota fetch so overlapping popover/tab/reconcile triggers
+    /// share one probe and append one row to `antigravity-limit-readings.jsonl`.
+    @ObservationIgnored private var antigravityRefreshTask: Task<Bool, Never>?
+    @ObservationIgnored private var antigravityRefreshTaskGen: Int?
     /// Injectable store seam so tests run against an isolated temporary directory.
     @ObservationIgnored var antigravityAccountStore: AntigravityAccountStore = .shared
     /// Injectable reading-log seam so tests never pollute `~/.cache/codeburn/`.
@@ -819,6 +829,7 @@ final class AppStore {
         if scope == .combined {
             selectedClaudeConfigSourceId = nil
             selectedAntigravityAccountId = nil
+            selectedAntigravityPlanAccountId = nil
         }
 #if DEBUG
         if refreshSuppressedForTesting { return }
@@ -842,6 +853,7 @@ final class AppStore {
         // An Antigravity account scope only applies to Antigravity views.
         if provider != .antigravity {
             selectedAntigravityAccountId = nil
+            selectedAntigravityPlanAccountId = nil
         }
         startInteractiveSelectionRefresh()
     }
@@ -853,6 +865,7 @@ final class AppStore {
             selectedProvider = .all
             selectedScope = .local
             selectedAntigravityAccountId = nil
+            selectedAntigravityPlanAccountId = nil
         }
         startInteractiveSelectionRefresh()
     }
@@ -867,6 +880,7 @@ final class AppStore {
         if scope == .combined {
             selectedClaudeConfigSourceId = nil
             selectedAntigravityAccountId = nil
+            selectedAntigravityPlanAccountId = nil
         }
         startInteractiveSelectionRefresh()
     }
@@ -892,9 +906,7 @@ final class AppStore {
             selectedAntigravityPlanAccountId = nil
         }
         startInteractiveSelectionRefresh()
-        Task { [weak self] in
-            await self?.refreshAntigravityLimits(force: true)
-        }
+        _ = startAntigravityLimitsRefresh(force: true)
     }
 
     /// Returns Plan (and the top scope selector, if narrowed to an account)
@@ -905,9 +917,7 @@ final class AppStore {
             selectedAntigravityAccountId = activeAntigravityAccountId
         }
         startInteractiveSelectionRefresh()
-        Task { [weak self] in
-            await self?.refreshAntigravityLimits(force: true)
-        }
+        _ = startAntigravityLimitsRefresh(force: true)
     }
 
     private func startInteractiveSelectionRefresh() {
@@ -2287,10 +2297,14 @@ final class AppStore {
         if let id = Self.nonEmpty(antigravityUsage?.accountId) { return id }
         if let id = AntigravityAccountIdentity.optionalAccountId(forEmail: antigravityUsage?.accountEmail) { return id }
         if let id = Self.nonEmpty(antigravityAccountsRegistry.activeAccountId) { return id }
+        let removedIds = Set(antigravityAccountsRegistry.removedAccountIds ?? [])
         for report in antigravityLimitsByAccount.values {
-            if let id = Self.nonEmpty(report.activeAccountId) { return id }
+            if let id = Self.nonEmpty(report.activeAccountId), !removedIds.contains(id) { return id }
         }
-        return Self.nonEmpty(payload.antigravityAccounts?.activeId)
+        if let id = Self.nonEmpty(payload.antigravityAccounts?.activeId), !removedIds.contains(id) {
+            return id
+        }
+        return nil
     }
 
     /// Last known signed-in account id, preserved even across a transient
@@ -2359,10 +2373,24 @@ final class AppStore {
             var plan: String?
             var lastSeenAt: Date?
             var isLegacy: Bool
+            var hasAuthoritativeLabel: Bool
         }
 
         var drafts: [String: Draft] = [:]
         var includeLegacy = false
+
+        let liveAccountId: String? = {
+            guard let usage = antigravityUsage else { return nil }
+            return Self.nonEmpty(usage.accountId)
+                ?? AntigravityAccountIdentity.optionalAccountId(forEmail: usage.accountEmail)
+        }()
+        let suppressedRemovedIds: Set<String> = {
+            let removed = Set(antigravityAccountsRegistry.removedAccountIds ?? [])
+            guard !removed.isEmpty else { return [] }
+            return removed.filter { id in
+                antigravityAccountsRegistry.accounts[id] == nil && id != liveAccountId
+            }
+        }()
 
         func upsert(
             id: String,
@@ -2379,6 +2407,9 @@ final class AppStore {
                 includeLegacy = true
                 return
             }
+            if suppressedRemovedIds.contains(trimmedId) {
+                return
+            }
             let cleanEmail = AntigravityAccountIdentity.cleanEmail(email)
             let cleanLabel: String? = {
                 guard let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
@@ -2391,8 +2422,9 @@ final class AppStore {
             if var existing = drafts[trimmedId] {
                 if existing.email == nil { existing.email = cleanEmail }
                 if preferIncomingLabel {
-                    if let cleanLabel { existing.label = cleanLabel }
-                } else if existing.label == nil {
+                    existing.label = cleanLabel
+                    existing.hasAuthoritativeLabel = true
+                } else if !existing.hasAuthoritativeLabel && existing.label == nil {
                     existing.label = cleanLabel
                 }
                 if existing.plan == nil { existing.plan = cleanPlan }
@@ -2407,7 +2439,8 @@ final class AppStore {
                     label: cleanLabel,
                     plan: cleanPlan,
                     lastSeenAt: lastSeenAt,
-                    isLegacy: false
+                    isLegacy: false,
+                    hasAuthoritativeLabel: preferIncomingLabel
                 )
             }
         }
@@ -2489,7 +2522,7 @@ final class AppStore {
                 email: option.email,
                 label: customLabel,
                 plan: option.plan,
-                lastSeenAt: nil,
+                lastSeenAt: option.lastSeenAt.flatMap(ClaudeLimitsReport.parseDate),
                 isLegacy: false
             )
         }
@@ -2580,6 +2613,13 @@ final class AppStore {
     func removeAntigravityAccount(id: String) async {
         await antigravityAccountStore.removeAccount(id: id)
         antigravityAccountsRegistry = await antigravityAccountStore.snapshot()
+        if antigravityLimitsInFlightKey == id {
+            antigravityLimitsGeneration &+= 1
+            antigravityLimitsTask?.cancel()
+            antigravityLimitsTask = nil
+            antigravityLimitsInFlightKey = nil
+            isAntigravityLimitsLoading = false
+        }
         antigravityLimitsByAccount.removeValue(forKey: id)
         antigravityLimitsFetchedAtByAccount.removeValue(forKey: id)
         var selectionChanged = false
@@ -2645,34 +2685,61 @@ final class AppStore {
         )
 
         if activeChanged || !isViewingInactiveAntigravityAccount || antigravityLimits == nil {
-            Task { [weak self] in await self?.refreshAntigravityLimits(force: true) }
+            _ = startAntigravityLimitsRefresh(force: true)
         }
+    }
+
+    private func runAntigravityRefreshSingleFlight(isBootstrap: Bool) async -> Bool {
+        let gen = antigravityRefreshGen
+        if let task = antigravityRefreshTask, antigravityRefreshTaskGen == gen {
+            return await task.value
+        }
+        let previousActiveId = lastKnownActiveAntigravityAccountId
+        let readingLog = antigravityLimitReadingLog
+        let fetcher = antigravityUsageFetcher
+        if isBootstrap {
+            antigravityLoadState = .bootstrapping
+        } else if antigravityUsage == nil {
+            antigravityLoadState = .loading
+        }
+        let task = Task<Bool, Never> { [weak self] in
+            defer {
+                if let self, self.antigravityRefreshGen == gen {
+                    self.antigravityRefreshTask = nil
+                    self.antigravityRefreshTaskGen = nil
+                }
+            }
+            guard let self else { return false }
+            do {
+                let usage = try await fetcher()
+                guard gen == self.antigravityRefreshGen else { return false }
+                await self.recordAndApplyAntigravityUsage(usage, previousActiveId: previousActiveId, generation: gen)
+                return self.antigravityLoadState == .loaded
+            } catch let err as AntigravitySubscriptionService.FetchError {
+                guard gen == self.antigravityRefreshGen else { return false }
+                await AntigravityLimitReadingLog.recordFailure(err, accountId: previousActiveId, log: readingLog)
+                guard gen == self.antigravityRefreshGen else { return false }
+                self.applyAntigravityFetchError(err)
+                return false
+            } catch {
+                guard gen == self.antigravityRefreshGen else { return false }
+                await AntigravityLimitReadingLog.recordFailure(error, accountId: previousActiveId, log: readingLog)
+                guard gen == self.antigravityRefreshGen else { return false }
+                self.antigravityError = self.sanitizeForUI(error.localizedDescription)
+                self.antigravityLoadState = .failed
+                return false
+            }
+        }
+        antigravityRefreshTask = task
+        antigravityRefreshTaskGen = gen
+        return await task.value
     }
 
     /// No credential dance at all: discovery is `ps` + loopback probes of the
     /// local language server, so the first refresh tick activates dormant
     /// state, like Kimi/Gemini/Copilot.
     func bootstrapAntigravity() async {
-        // Capture the generation before the await so a disconnect that lands
-        // mid-fetch cannot be resurrected into .loaded when the fetch returns.
-        let gen = antigravityRefreshGen
-        let previousActiveId = lastKnownActiveAntigravityAccountId
-        let readingLog = antigravityLimitReadingLog
-        antigravityLoadState = .bootstrapping
-        do {
-            let usage = try await antigravityUsageFetcher()
-            guard gen == antigravityRefreshGen else { return }
-            await recordAndApplyAntigravityUsage(usage, previousActiveId: previousActiveId, generation: gen)
-        } catch let err as AntigravitySubscriptionService.FetchError {
-            await AntigravityLimitReadingLog.recordFailure(err, accountId: previousActiveId, log: readingLog)
-            guard gen == antigravityRefreshGen else { return }
-            applyAntigravityFetchError(err)
-        } catch {
-            await AntigravityLimitReadingLog.recordFailure(error, accountId: previousActiveId, log: readingLog)
-            guard gen == antigravityRefreshGen else { return }
-            antigravityError = sanitizeForUI(error.localizedDescription)
-            antigravityLoadState = .failed
-        }
+        _ = await runAntigravityRefreshSingleFlight(isBootstrap: true)
     }
 
     func refreshAntigravity() async {
@@ -2682,62 +2749,45 @@ final class AppStore {
     @discardableResult
     func refreshAntigravityReportingSuccess() async -> Bool {
         if case .dormant = antigravityLoadState {
-            await bootstrapAntigravity()
-            return antigravityLoadState == .loaded
+            return await runAntigravityRefreshSingleFlight(isBootstrap: true)
         }
         // Only an explicit Disconnect stops the cadence probe; there is no
         // credential file to poll for, the probe IS the availability check.
         if case .notBootstrapped = antigravityLoadState { return false }
-        let gen = antigravityRefreshGen
-        let previousActiveId = lastKnownActiveAntigravityAccountId
-        let readingLog = antigravityLimitReadingLog
-        if antigravityUsage == nil { antigravityLoadState = .loading }
-        do {
-            let usage = try await antigravityUsageFetcher()
-            guard gen == antigravityRefreshGen else { return false }
-            await recordAndApplyAntigravityUsage(usage, previousActiveId: previousActiveId, generation: gen)
-            return antigravityLoadState == .loaded
-        } catch let err as AntigravitySubscriptionService.FetchError {
-            await AntigravityLimitReadingLog.recordFailure(err, accountId: previousActiveId, log: readingLog)
-            guard gen == antigravityRefreshGen else { return false }
-            applyAntigravityFetchError(err)
-            return false
-        } catch {
-            await AntigravityLimitReadingLog.recordFailure(error, accountId: previousActiveId, log: readingLog)
-            guard gen == antigravityRefreshGen else { return false }
-            antigravityError = sanitizeForUI(error.localizedDescription)
-            antigravityLoadState = .failed
-            return false
-        }
+        return await runAntigravityRefreshSingleFlight(isBootstrap: false)
     }
 
-    /// Refreshes `antigravityLimits` for the currently viewed Plan account, at
-    /// most once per `minAge` unless forced or that account has no cached
-    /// report yet. Uses a generation counter + target-account check so rapid
-    /// dropdown switches never let a late-arriving response overwrite a newer
-    /// account's report.
-    func refreshAntigravityLimits(force: Bool = false, minAge: TimeInterval = 60) async {
-        guard antigravityLoadState != .notBootstrapped else { return }
+    /// Synchronously starts (or coalesces onto) a per-account limits fetch so
+    /// fire-and-forget callers (`recordAndApplyAntigravityUsage`, `switchTo`)
+    /// and immediate `await refreshAntigravityLimits(...)` callers share one
+    /// in-flight task per target account without cancelling each other.
+    @discardableResult
+    private func startAntigravityLimitsRefresh(force: Bool = false, minAge: TimeInterval = 60) -> Task<Void, Never>? {
+        guard antigravityLoadState != .notBootstrapped else { return nil }
         guard antigravityUsage != nil
             || !antigravityAccountsRegistry.accounts.isEmpty
-            || selectedAntigravityPlanAccountId != nil else { return }
+            || selectedAntigravityPlanAccountId != nil else { return nil }
+
+        // Backoff is unconditional (before hasCachedReport) so an older CLI
+        // that never produces a cached report is not re-spawned on every tick.
+        if let retryAfter = antigravityLimitsRetryAfter, Date() < retryAfter {
+            return nil
+        }
 
         let targetAccountId = effectiveAntigravityPlanAccountId
         let targetKey = targetAccountId ?? Self.defaultAntigravityLimitsKey
         let hasCachedReport = antigravityLimitsByAccount[targetKey] != nil
 
-        if !force && hasCachedReport {
-            if let task = antigravityLimitsTask {
-                await task.value
-                return
-            }
-            if let fetchedAt = antigravityLimitsFetchedAtByAccount[targetKey],
-               Date().timeIntervalSince(fetchedAt) < minAge {
-                return
-            }
+        // Single-flight coalescing per target account: never cancel an in-flight
+        // fetch that is already targeting the same account.
+        if let task = antigravityLimitsTask, antigravityLimitsInFlightKey == targetKey {
+            return task
         }
-        if hasCachedReport, let retryAfter = antigravityLimitsRetryAfter, Date() < retryAfter {
-            return
+
+        if !force && hasCachedReport,
+           let fetchedAt = antigravityLimitsFetchedAtByAccount[targetKey],
+           Date().timeIntervalSince(fetchedAt) < minAge {
+            return nil
         }
 
         antigravityLimitsTask?.cancel()
@@ -2747,6 +2797,13 @@ final class AppStore {
         isAntigravityLimitsLoading = true
 
         let task = Task { [weak self] in
+            defer {
+                if let self, self.antigravityLimitsGeneration == generation {
+                    self.antigravityLimitsTask = nil
+                    self.antigravityLimitsInFlightKey = nil
+                    self.isAntigravityLimitsLoading = false
+                }
+            }
             do {
                 let report = try await fetcher(targetAccountId)
                 guard let self,
@@ -2776,18 +2833,31 @@ final class AppStore {
             }
         }
         antigravityLimitsTask = task
-        await task.value
-        if antigravityLimitsGeneration == generation {
-            antigravityLimitsTask = nil
-            isAntigravityLimitsLoading = false
+        antigravityLimitsInFlightKey = targetKey
+        return task
+    }
+
+    /// Refreshes `antigravityLimits` for the currently viewed Plan account, at
+    /// most once per `minAge` unless forced or that account has no cached
+    /// report yet. Uses a generation counter + target-account check so rapid
+    /// dropdown switches never let a late-arriving response overwrite a newer
+    /// account's report.
+    func refreshAntigravityLimits(force: Bool = false, minAge: TimeInterval = 60) async {
+        if let task = startAntigravityLimitsRefresh(force: force, minAge: minAge) {
+            await task.value
         }
     }
 
     func disconnectAntigravity() {
         antigravityRefreshGen &+= 1
+        antigravityRefreshTask?.cancel()
+        antigravityRefreshTask = nil
+        antigravityRefreshTaskGen = nil
         antigravityLimitsGeneration &+= 1
         antigravityLimitsTask?.cancel()
         antigravityLimitsTask = nil
+        antigravityLimitsInFlightKey = nil
+        antigravityLimitsRetryAfter = nil
         antigravityLimitsByAccount.removeAll()
         antigravityLimitsFetchedAtByAccount.removeAll()
         isAntigravityLimitsLoading = false

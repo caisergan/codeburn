@@ -55,25 +55,32 @@ actor AntigravityAccountStore {
         var version: Int
         var activeAccountId: String?
         var accounts: [String: AccountRecord]
+        /// Tombstones for accounts the user explicitly removed from CodeBurn,
+        /// preventing historical logs or older CLI payloads from resurrecting
+        /// them as raw `"acc_..."` hashes until the user signs back in.
+        var removedAccountIds: [String]?
 
         static let empty = AccountsRegistry(
             version: AntigravityAccountStore.currentVersion,
             activeAccountId: nil,
-            accounts: [:]
+            accounts: [:],
+            removedAccountIds: nil
         )
 
         init(
             version: Int = AntigravityAccountStore.currentVersion,
             activeAccountId: String? = nil,
-            accounts: [String: AccountRecord] = [:]
+            accounts: [String: AccountRecord] = [:],
+            removedAccountIds: [String]? = nil
         ) {
             self.version = version
             self.activeAccountId = activeAccountId
             self.accounts = accounts
+            self.removedAccountIds = removedAccountIds
         }
 
         private enum CodingKeys: String, CodingKey {
-            case version, activeAccountId, accounts
+            case version, activeAccountId, accounts, removedAccountIds
         }
 
         init(from decoder: Decoder) throws {
@@ -81,6 +88,7 @@ actor AntigravityAccountStore {
             version = try c.decodeIfPresent(Int.self, forKey: .version) ?? AntigravityAccountStore.currentVersion
             activeAccountId = try c.decodeIfPresent(String.self, forKey: .activeAccountId)
             accounts = try c.decodeIfPresent([String: AccountRecord].self, forKey: .accounts) ?? [:]
+            removedAccountIds = try c.decodeIfPresent([String].self, forKey: .removedAccountIds)
         }
     }
 
@@ -443,6 +451,7 @@ actor AntigravityAccountStore {
         )
         registry.activeAccountId = id
         registry.accounts[id] = record
+        Self.clearRemovedTombstone(id, in: &registry)
 
         do {
             try saveRegistry(registry)
@@ -490,6 +499,7 @@ actor AntigravityAccountStore {
             )
         }
         registry.activeAccountId = id
+        Self.clearRemovedTombstone(id, in: &registry)
 
         do {
             try saveRegistry(registry)
@@ -500,6 +510,12 @@ actor AntigravityAccountStore {
 
         _ = appendTimelineIfNeeded(accountId: id, source: source, cascadeId: cascadeId, at: now)
         return id
+    }
+
+    private static func clearRemovedTombstone(_ id: String, in registry: inout AccountsRegistry) {
+        guard var tombstones = registry.removedAccountIds else { return }
+        tombstones.removeAll { $0 == id }
+        registry.removedAccountIds = tombstones.isEmpty ? nil : tombstones
     }
 
     /// Updates the user-defined alias for `id`. Passing `nil` or a blank string
@@ -517,15 +533,27 @@ actor AntigravityAccountStore {
         }
     }
 
-    /// Removes `id` from the registry, clearing `activeAccountId` if it matched.
+    /// Removes `id` from the registry, clearing `activeAccountId` if it matched,
+    /// and records a deduped tombstone in `removedAccountIds` so historical logs
+    /// never resurrect it as a raw `"acc_..."` hash until the user signs back in.
     func removeAccount(id: String) {
-        guard var registry = loadRegistryForMutation() else { return }
-        let removed = registry.accounts.removeValue(forKey: id)
-        let activeCleared = registry.activeAccountId == id
+        let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty, var registry = loadRegistryForMutation() else { return }
+        let removed = registry.accounts.removeValue(forKey: trimmedId)
+        let activeCleared = registry.activeAccountId == trimmedId
         if activeCleared {
             registry.activeAccountId = nil
         }
-        guard removed != nil || activeCleared else { return }
+        var tombstones = registry.removedAccountIds ?? []
+        let tombstoneAdded: Bool
+        if trimmedId != AntigravityAccountIdentity.legacyAccountId, !tombstones.contains(trimmedId) {
+            tombstones.append(trimmedId)
+            registry.removedAccountIds = tombstones
+            tombstoneAdded = true
+        } else {
+            tombstoneAdded = false
+        }
+        guard removed != nil || activeCleared || tombstoneAdded else { return }
         do {
             try saveRegistry(registry)
         } catch {

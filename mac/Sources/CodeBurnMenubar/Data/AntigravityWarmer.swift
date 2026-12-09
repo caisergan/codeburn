@@ -374,29 +374,40 @@ final class AntigravityWarmer {
             for group in prefs.groups { due[group] = "scheduled" }
         }
         var windowsChanged = false
-        for (key, window) in Array(windows) {
-            let parsed = AntigravityWarmRules.parseWindowKey(key)
-            if parsed.accountId == activeAccountId {
-                guard now.timeIntervalSince(window.resetsAt) >= 60 else { continue }
-                // Decided once per reset, whatever the answer.
-                windows[key] = nil
-                windowsChanged = true
-                if due[parsed.groupId] == nil,
-                   AntigravityWarmRules.shouldAutoWarm(
-                       prefs: prefs,
-                       group: parsed.groupId,
-                       window: window,
-                       history: history,
-                       accountId: activeAccountId,
-                       now: now
-                   ) {
-                    due[parsed.groupId] = "auto"
+        if let activeAccountId {
+            for (key, window) in Array(windows) {
+                let parsed = AntigravityWarmRules.parseWindowKey(key)
+                if parsed.accountId == activeAccountId {
+                    guard now.timeIntervalSince(window.resetsAt) >= 60 else { continue }
+                    // Decided once per reset, whatever the answer.
+                    windows[key] = nil
+                    windowsChanged = true
+                    if due[parsed.groupId] == nil,
+                       AntigravityWarmRules.shouldAutoWarm(
+                           prefs: prefs,
+                           group: parsed.groupId,
+                           window: window,
+                           history: history,
+                           accountId: activeAccountId,
+                           now: now
+                       ) {
+                        due[parsed.groupId] = "auto"
+                    }
+                } else if now.timeIntervalSince(window.resetsAt) > 10 * 60 {
+                    // Prune expired windows for inactive accounts or legacy bare keys
+                    // without ever triggering an auto-warm on the active account.
+                    windows[key] = nil
+                    windowsChanged = true
                 }
-            } else if now.timeIntervalSince(window.resetsAt) > 10 * 60 {
-                // Prune expired windows for inactive accounts or legacy bare keys
-                // without ever triggering an auto-warm on the active account.
-                windows[key] = nil
-                windowsChanged = true
+            }
+        } else {
+            // Never evaluate bare legacy keys (`nil == nil`) while signed out;
+            // still prune expired entries past the 10-minute grace window.
+            for (key, window) in Array(windows) {
+                if now.timeIntervalSince(window.resetsAt) > 10 * 60 {
+                    windows[key] = nil
+                    windowsChanged = true
+                }
             }
         }
         if windowsChanged { saveWindows() }
@@ -406,7 +417,7 @@ final class AntigravityWarmer {
             if let warmRunnerForTesting {
                 _ = await warmRunnerForTesting(groups, trigger)
             } else {
-                _ = await warm(groups: groups, trigger: trigger)
+                _ = await warm(groups: groups, trigger: trigger, expectedAccountId: activeAccountId)
             }
         }
     }
@@ -417,15 +428,26 @@ final class AntigravityWarmer {
     func warmNow() async {
         guard !isWarming else { return }
         banner = nil
-        let results = await warm(groups: prefs.groups, trigger: "manual")
+        let results = await warm(
+            groups: prefs.groups,
+            trigger: "manual",
+            expectedAccountId: store?.activeAntigravityAccountId
+        )
         show(Self.banner(for: results))
     }
 
     /// Reads quota fresh, then sends one warm per idle group in `groups`.
     /// A group with a running window, a full week or no reading is skipped
-    /// and nothing is sent for it.
+    /// and nothing is sent for it. When `expectedAccountId` is provided and
+    /// the signed-in account changed before/during the refresh, aborts cleanly
+    /// without warming the wrong account.
     @discardableResult
-    func warm(groups: Set<String>, trigger: String, now: () -> Date = Date.init) async -> [AntigravityWarmResult] {
+    func warm(
+        groups: Set<String>,
+        trigger: String,
+        expectedAccountId: String? = nil,
+        now: () -> Date = Date.init
+    ) async -> [AntigravityWarmResult] {
         guard !isWarming, let store, !groups.isEmpty else { return [] }
         isWarming = true
         defer { isWarming = false }
@@ -440,6 +462,19 @@ final class AntigravityWarmer {
             })
         }
         let activeAccountId = usage.accountId
+        if let expected = expectedAccountId, !expected.isEmpty, activeAccountId != expected {
+            return record(groups.sorted().map { groupId in
+                let name = usage.groups.first(where: { $0.id == groupId })?.name ?? groupId
+                return result(
+                    trigger: trigger,
+                    group: groupId,
+                    name: name,
+                    outcome: "skipped",
+                    reason: "account_changed",
+                    accountId: activeAccountId
+                )
+            })
+        }
         var results: [AntigravityWarmResult] = []
         var sent: [String] = []
         for group in usage.groups where groups.contains(group.id) {
@@ -617,6 +652,7 @@ final class AntigravityWarmer {
                 text = L("A 5-hour window is already running, so nothing was sent")
             }
         case "weekly_full": text = L("The weekly limit is used up, so nothing was sent")
+        case "account_changed": text = L("The signed-in Antigravity account changed, so nothing was sent")
         case "usage_unavailable":
             if let detail = result.detail { text = L("Couldn't read Antigravity quota (%@), so nothing was sent", detail) }
             else { text = L("Couldn't read Antigravity quota, so nothing was sent") }

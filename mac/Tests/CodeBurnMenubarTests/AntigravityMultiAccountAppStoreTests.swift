@@ -111,7 +111,8 @@ struct AntigravityMultiAccountAppStoreTests {
         cost: Double,
         calls: Int = 0,
         providers: [String: Double] = [:],
-        providerDetails: [ProviderDetail] = []
+        providerDetails: [ProviderDetail] = [],
+        antigravityAccounts: AntigravityAccountSelector? = nil
     ) -> MenubarPayload {
         MenubarPayload(
             generated: "2026-12-09T14:15:00.000Z",
@@ -142,7 +143,8 @@ struct AntigravityMultiAccountAppStoreTests {
             ),
             optimize: OptimizeBlock(findingCount: 0, savingsUSD: 0, topFindings: []),
             history: HistoryBlock(daily: []),
-            combined: nil
+            combined: nil,
+            antigravityAccounts: antigravityAccounts
         )
     }
 
@@ -664,5 +666,451 @@ struct AntigravityMultiAccountAppStoreTests {
             let image = try #require(renderer.cgImage)
             #expect(CGFloat(image.width) / 2 == width + 28)
         }
+    }
+
+    // MARK: - Adversarial verifier regression tests
+
+    @MainActor
+    @Test("refreshAntigravityLimits coalesces same-account cold switches and enforces older-CLI backoff without cached report")
+    func limitsCoalescingAndOlderCLIBackoff() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = makeIsolatedStore(dir: dir)
+        let aliceUsage = sampleUsage(email: Self.aliceEmail, fetchedAt: Self.t0)
+        let bobUsage = sampleUsage(email: Self.bobEmail, fetchedAt: Self.t1)
+        _ = await store.antigravityAccountStore.recordUsage(aliceUsage, at: Self.t0)
+        _ = await store.antigravityAccountStore.recordUsage(bobUsage, at: Self.t1)
+        await store.loadAntigravityAccountsRegistry()
+        store.antigravityUsage = aliceUsage
+        store.antigravityLoadState = .loaded
+
+        let bobReport = try sampleLimitsReport(accountId: Self.bobId, activeAccountId: Self.aliceId, plan: "Bob Plan")
+
+        final class Gate: @unchecked Sendable {
+            var calls = 0
+            var continuation: CheckedContinuation<AntigravityLimitsReport, Never>?
+        }
+        let gate = Gate()
+        store.antigravityLimitsFetcher = { accountId in
+            gate.calls += 1
+            #expect(accountId == Self.bobId)
+            return await withCheckedContinuation { cont in
+                gate.continuation = cont
+            }
+        }
+
+        // Cold switch to Bob starts 1 limits fetch; simultaneous view `.task(minAge: 30)`
+        // and explicit `force: true` for Bob MUST coalesce onto that single fetch!
+        store.switchTo(antigravityAccountId: Self.bobId)
+        for _ in 0..<20 where gate.continuation == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let tView = Task { await store.refreshAntigravityLimits(minAge: 30) }
+        let tForce = Task { await store.refreshAntigravityLimits(force: true) }
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(gate.calls == 1)
+
+        gate.continuation?.resume(returning: bobReport)
+        await tView.value
+        await tForce.value
+        #expect(gate.calls == 1)
+        #expect(store.antigravityLimits?.accountId == Self.bobId)
+
+        // Older CLI fails with nonZeroExit when no cached report exists for Carol:
+        // 10-minute backoff MUST apply even when hasCachedReport == false!
+        let carolUsage = sampleUsage(email: Self.carolEmail, fetchedAt: Self.t0)
+        _ = await store.antigravityAccountStore.recordUsage(carolUsage, at: Self.t0)
+        await store.loadAntigravityAccountsRegistry()
+        store.selectedAntigravityPlanAccountId = Self.carolId
+
+        final class FailCounter: @unchecked Sendable { var calls = 0 }
+        let failCounter = FailCounter()
+        store.antigravityLimitsFetcher = { _ in
+            failCounter.calls += 1
+            throw DataClientError.nonZeroExit(code: 1, stderr: "unknown option '--provider'")
+        }
+        await store.refreshAntigravityLimits(force: false)
+        await store.refreshAntigravityLimits(force: false)
+        await store.refreshAntigravityLimits(force: true)
+        #expect(failCounter.calls == 1)
+    }
+
+    @MainActor
+    @Test("concurrent live quota refreshes coalesce into a single fetch and single reading-log row")
+    func concurrentLiveRefreshesSingleFlight() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = makeIsolatedStore(dir: dir)
+        let aliceUsage = sampleUsage(email: Self.aliceEmail, fetchedAt: Self.t1)
+        let aliceReport = try sampleLimitsReport(accountId: Self.aliceId, activeAccountId: Self.aliceId)
+
+        final class Gate: @unchecked Sendable {
+            var fetchCount = 0
+            var continuation: CheckedContinuation<AntigravityUsage, Never>?
+        }
+        let gate = Gate()
+        store.antigravityUsageFetcher = {
+            gate.fetchCount += 1
+            return await withCheckedContinuation { cont in
+                gate.continuation = cont
+            }
+        }
+        store.antigravityLimitsFetcher = { _ in aliceReport }
+
+        // Simulate popoverDidShow + handleButtonClick + Plan.task overlapping from .dormant.
+        let t1 = Task { await store.refreshAntigravityReportingSuccess() }
+        let t2 = Task { await store.bootstrapAntigravity() }
+        let t3 = Task { await store.refreshAntigravityReportingSuccess() }
+
+        for _ in 0..<20 where gate.continuation == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(gate.fetchCount == 1)
+        gate.continuation?.resume(returning: aliceUsage)
+
+        let r1 = await t1.value
+        await t2.value
+        let r3 = await t3.value
+        #expect(r1)
+        #expect(r3)
+        #expect(gate.fetchCount == 1)
+
+        let logURL = dir.appendingPathComponent("antigravity-limit-readings.jsonl")
+        let lines = try String(contentsOf: logURL, encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        #expect(lines.count == 1)
+    }
+
+    @MainActor
+    @Test("reconcileActiveAccount coalesces concurrent auth events and detects sign-out from transientFailure/loading")
+    func reconcileCoalescesConcurrentAuthAndDetectsTransientFailureSignOut() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = makeIsolatedStore(dir: dir)
+        let aliceUsage = sampleUsage(email: Self.aliceEmail, fetchedAt: Self.t0)
+        _ = await store.antigravityAccountStore.recordUsage(aliceUsage, at: Self.t0)
+        await store.loadAntigravityAccountsRegistry()
+        store.antigravityUsage = aliceUsage
+        store.antigravityLoadState = .loaded
+
+        // Hold Pass 1 ("view") returning Alice while an "auth" event arrives after switch to Bob.
+        final class ReconcileGate: @unchecked Sendable {
+            var calls = 0
+            var pass1Continuation: CheckedContinuation<(email: String, source: String)?, Never>?
+        }
+        let gate = ReconcileGate()
+        let attributor = AntigravityActivityAttributor(
+            minIntervalPerPath: 0,
+            detectAccount: {
+                gate.calls += 1
+                if gate.calls == 1 {
+                    return await withCheckedContinuation { cont in
+                        gate.pass1Continuation = cont
+                    }
+                }
+                return (email: Self.bobEmail, source: "keychain")
+            }
+        )
+
+        let viewTask = Task {
+            await attributor.reconcileActiveAccount(source: "view", at: Self.t1, store: store)
+        }
+        for _ in 0..<20 where gate.pass1Continuation == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let authTask = Task {
+            await attributor.reconcileActiveAccount(source: "auth", at: Self.t2, store: store)
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        gate.pass1Continuation?.resume(returning: (email: Self.aliceEmail, source: "keychain"))
+
+        let viewResult = await viewTask.value
+        let authResult = await authTask.value
+        #expect(gate.calls == 2)
+        #expect(viewResult)
+        #expect(authResult)
+        #expect(store.activeAntigravityAccountId == Self.bobId)
+
+        // Sign-out detection from .transientFailure and .loading (not only .loaded).
+        let signedOutAttributor = AntigravityActivityAttributor(
+            minIntervalPerPath: 0,
+            detectAccount: { nil }
+        )
+        store.antigravityUsage = nil
+        store.antigravityLoadState = .transientFailure(retryAt: nil)
+        #expect(await signedOutAttributor.reconcileActiveAccount(source: "auth", at: Self.t2, store: store))
+
+        store.antigravityLoadState = .loading
+        #expect(await signedOutAttributor.reconcileActiveAccount(source: "auth", at: Self.t2, store: store))
+
+        store.antigravityLoadState = .noCredentials
+        #expect(!(await signedOutAttributor.reconcileActiveAccount(source: "auth", at: Self.t2, store: store)))
+    }
+
+    @MainActor
+    @Test("viewing refresh decision bootstraps dormant Manual-cadence launch and switch check gates Manual/non-installed users")
+    func viewingDecisionAndBackgroundSwitchCheckGates() {
+        let now = Self.t2
+        // Dormant without live usage MUST bootstrap on view (fixes Manual-cadence launch stall).
+        #expect(
+            AppDelegate.shouldRefreshAntigravityForViewing(
+                accountChanged: false,
+                loadState: .dormant,
+                hasLiveUsage: false,
+                lastRefreshAt: nil,
+                now: now
+            )
+        )
+        // Already bootstrapping / within 30s floor -> do not duplicate.
+        #expect(
+            !AppDelegate.shouldRefreshAntigravityForViewing(
+                accountChanged: false,
+                loadState: .bootstrapping,
+                hasLiveUsage: false,
+                lastRefreshAt: nil,
+                now: now
+            )
+        )
+        #expect(
+            !AppDelegate.shouldRefreshAntigravityForViewing(
+                accountChanged: false,
+                loadState: .loaded,
+                hasLiveUsage: true,
+                lastRefreshAt: now.addingTimeInterval(-10),
+                now: now
+            )
+        )
+        #expect(
+            AppDelegate.shouldRefreshAntigravityForViewing(
+                accountChanged: false,
+                loadState: .loaded,
+                hasLiveUsage: true,
+                lastRefreshAt: now.addingTimeInterval(-35),
+                now: now
+            )
+        )
+
+        // Background 60s switch check: skipped on Manual cadence.
+        #expect(
+            !AppDelegate.shouldRunAntigravityAccountSwitchCheck(
+                cadence: .manual,
+                loadState: .loaded,
+                hasLiveUsage: true,
+                hasObservedAccounts: true,
+                hasInstalledAntigravity: true,
+                lastCheckAt: nil,
+                now: now
+            )
+        )
+        // Skipped for non-Antigravity users (never observed and not installed), even in .noCredentials.
+        #expect(
+            !AppDelegate.shouldRunAntigravityAccountSwitchCheck(
+                cadence: .twoMinutes,
+                loadState: .noCredentials,
+                hasLiveUsage: false,
+                hasObservedAccounts: false,
+                hasInstalledAntigravity: false,
+                lastCheckAt: nil,
+                now: now
+            )
+        )
+        // Allowed for installed signed-out user after 60s.
+        #expect(
+            AppDelegate.shouldRunAntigravityAccountSwitchCheck(
+                cadence: .twoMinutes,
+                loadState: .noCredentials,
+                hasLiveUsage: false,
+                hasObservedAccounts: false,
+                hasInstalledAntigravity: true,
+                lastCheckAt: now.addingTimeInterval(-65),
+                now: now
+            )
+        )
+    }
+
+    @MainActor
+    @Test("removed account does not resurrect as raw hash from stale limits/payload and reappears on sign-in")
+    func removedAccountNeverResurrectsUntilSignBackIn() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = makeIsolatedStore(dir: dir)
+        let aliceUsage = sampleUsage(email: Self.aliceEmail, fetchedAt: Self.t0)
+        let bobUsage = sampleUsage(email: Self.bobEmail, fetchedAt: Self.t1)
+        _ = await store.antigravityAccountStore.recordUsage(aliceUsage, at: Self.t0)
+        _ = await store.antigravityAccountStore.recordUsage(bobUsage, at: Self.t1)
+        await store.loadAntigravityAccountsRegistry()
+        store.antigravityUsage = bobUsage
+        store.antigravityLoadState = .loaded
+
+        // Build a limits report and payload that BOTH still mention Alice (without email, like raw logs).
+        var rawRoot = try #require(
+            JSONSerialization.jsonObject(with: AntigravityLimitsFixture.json()) as? [String: Any]
+        )
+        rawRoot["accountId"] = Self.bobId
+        rawRoot["activeAccountId"] = Self.bobId
+        rawRoot["accounts"] = [
+            ["id": Self.bobId, "email": Self.bobEmail, "active": true, "isLegacy": false, "hasReadings": true, "hasCalls": true],
+            ["id": Self.aliceId, "active": false, "isLegacy": false, "hasReadings": true, "hasCalls": true],
+        ]
+        let reportWithAliceHash = try AntigravityLimitsReport.decode(JSONSerialization.data(withJSONObject: rawRoot))
+        store.antigravityLimitsFetcher = { _ in reportWithAliceHash }
+        await store.refreshAntigravityLimits(force: true)
+
+        let payloadWithAlice = samplePayload(
+            cost: 5,
+            calls: 2,
+            antigravityAccounts: AntigravityAccountSelector(
+                selectedId: nil,
+                activeId: Self.bobId,
+                options: [
+                    AntigravityAccountSelectorOption(id: Self.bobId, label: Self.bobEmail, email: Self.bobEmail, active: true),
+                    AntigravityAccountSelectorOption(id: Self.aliceId, label: Self.aliceId, email: nil, active: false),
+                ]
+            )
+        )
+        store.setCachedPayloadForTesting(payloadWithAlice, scope: .local, period: .today, provider: .all, fetchedAt: Date())
+
+        // Remove Alice: she MUST stay absent from menu options even though limits & payload mention her!
+        await store.removeAntigravityAccount(id: Self.aliceId)
+        #expect(store.antigravityAccountMenuOptions.map(\.id) == [Self.bobId])
+        #expect(store.antigravityAccountsRegistry.removedAccountIds == [Self.aliceId])
+
+        // Later, user signs back into Alice: tombstone clears and Alice reappears cleanly!
+        store.antigravityUsageFetcher = { aliceUsage }
+        #expect(await store.refreshAntigravityReportingSuccess())
+        #expect(store.antigravityAccountsRegistry.removedAccountIds == nil)
+        #expect(store.antigravityAccountMenuOptions.contains(where: { $0.id == Self.aliceId && $0.email == Self.aliceEmail }))
+    }
+
+    @MainActor
+    @Test("tab/scope/config switches clear selectedAntigravityPlanAccountId and cleared alias stays authoritative")
+    func dropdownSyncAndClearedAliasAuthority() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = makeIsolatedStore(dir: dir)
+        let aliceUsage = sampleUsage(email: Self.aliceEmail, fetchedAt: Self.t0)
+        let bobUsage = sampleUsage(email: Self.bobEmail, fetchedAt: Self.t1)
+        _ = await store.antigravityAccountStore.recordUsage(aliceUsage, at: Self.t0)
+        _ = await store.antigravityAccountStore.recordUsage(bobUsage, at: Self.t1)
+        await store.renameAntigravityAccount(id: Self.aliceId, label: "Old Alias")
+        store.antigravityUsage = bobUsage
+        store.antigravityLoadState = .loaded
+
+        // Seed stale limits report AND payload that still carry "Old Alias" for Alice.
+        var rawRoot = try #require(
+            JSONSerialization.jsonObject(with: AntigravityLimitsFixture.json()) as? [String: Any]
+        )
+        rawRoot["accountId"] = Self.bobId
+        rawRoot["activeAccountId"] = Self.bobId
+        rawRoot["accounts"] = [
+            ["id": Self.bobId, "email": Self.bobEmail, "active": true, "isLegacy": false, "hasReadings": true, "hasCalls": true],
+            ["id": Self.aliceId, "email": Self.aliceEmail, "label": "Old Alias", "active": false, "isLegacy": false, "hasReadings": true, "hasCalls": true],
+        ]
+        let staleReport = try AntigravityLimitsReport.decode(JSONSerialization.data(withJSONObject: rawRoot))
+        store.antigravityLimitsFetcher = { _ in staleReport }
+        await store.refreshAntigravityLimits(force: true)
+
+        let stalePayload = samplePayload(
+            cost: 3,
+            calls: 1,
+            antigravityAccounts: AntigravityAccountSelector(
+                selectedId: nil,
+                activeId: Self.bobId,
+                options: [
+                    AntigravityAccountSelectorOption(id: Self.aliceId, label: "Old Alias", email: Self.aliceEmail, active: false),
+                ]
+            )
+        )
+        store.setCachedPayloadForTesting(stalePayload, scope: .local, period: .today, provider: .all, fetchedAt: Date())
+
+        // Clearing Alice's alias in registry MUST NOT let stale limits/payload resurrect "Old Alias".
+        await store.renameAntigravityAccount(id: Self.aliceId, label: "   ")
+        let aliceOption = try #require(store.antigravityAccountMenuOptions.first(where: { $0.id == Self.aliceId }))
+        #expect(aliceOption.displayName == Self.aliceEmail)
+        #expect(aliceOption.shortName == "alice")
+
+        // Verify ALL 4 exit paths clear BOTH selectedAntigravityAccountId AND selectedAntigravityPlanAccountId.
+        store.selectedProvider = .antigravity
+        store.switchTo(antigravityAccountId: Self.aliceId)
+        #expect(store.selectedAntigravityAccountId == Self.aliceId)
+        #expect(store.selectedAntigravityPlanAccountId == Self.aliceId)
+
+        store.switchTo(provider: .claude)
+        #expect(store.selectedAntigravityAccountId == nil)
+        #expect(store.selectedAntigravityPlanAccountId == nil)
+
+        store.selectedProvider = .antigravity
+        store.switchTo(antigravityAccountId: Self.aliceId)
+        store.switchTo(scope: .combined)
+        #expect(store.selectedAntigravityAccountId == nil)
+        #expect(store.selectedAntigravityPlanAccountId == nil)
+
+        store.selectedScope = .local
+        store.selectedProvider = .antigravity
+        store.switchTo(antigravityAccountId: Self.aliceId)
+        store.setMenubarScope(.combined)
+        #expect(store.selectedAntigravityAccountId == nil)
+        #expect(store.selectedAntigravityPlanAccountId == nil)
+
+        store.selectedScope = .local
+        store.selectedProvider = .antigravity
+        store.switchTo(antigravityAccountId: Self.aliceId)
+        store.switchTo(claudeConfigSourceId: "claude-config:work")
+        #expect(store.selectedAntigravityAccountId == nil)
+        #expect(store.selectedAntigravityPlanAccountId == nil)
+    }
+
+    @MainActor
+    @Test("AntigravityAccountSelectorOption decodes lastSeenAt and feeds menu recency ordering")
+    func payloadSelectorDecodesLastSeenAt() throws {
+        let json = Data("""
+        {
+          "selectedId": null,
+          "activeId": null,
+          "options": [
+            { "id": "\(Self.aliceId)", "label": "\(Self.aliceEmail)", "email": "\(Self.aliceEmail)", "plan": "Pro", "lastSeenAt": "2026-12-09T10:00:00.000Z", "active": false, "isLegacy": false },
+            { "id": "\(Self.bobId)", "label": "\(Self.bobEmail)", "email": "\(Self.bobEmail)", "plan": "Ultra", "lastSeenAt": "2026-12-09T14:15:00.000Z", "active": false, "isLegacy": false }
+          ]
+        }
+        """.utf8)
+        let selector = try JSONDecoder().decode(AntigravityAccountSelector.self, from: json)
+        #expect(selector.options[0].lastSeenAt == "2026-12-09T10:00:00.000Z")
+        #expect(selector.options[1].lastSeenAt == "2026-12-09T14:15:00.000Z")
+
+        let store = AppStore()
+        store.suppressRefreshesForTesting()
+        let payload = samplePayload(cost: 1, calls: 1, antigravityAccounts: selector)
+        store.setCachedPayloadForTesting(payload, scope: .local, period: .today, provider: .all, fetchedAt: Date())
+
+        // Bob (14:15Z) sorts ahead of Alice (10:00Z) via decoded lastSeenAt!
+        let options = store.antigravityAccountMenuOptions
+        #expect(options.map(\.id) == [Self.bobId, Self.aliceId])
+        #expect(options[0].lastSeenAt == ClaudeLimitsReport.parseDate("2026-12-09T14:15:00.000Z"))
+        #expect(options[1].lastSeenAt == ClaudeLimitsReport.parseDate("2026-12-09T10:00:00.000Z"))
+    }
+
+    @Test("AntigravityAuthMonitor releases its FSEventStream retain cleanly on stop and deallocates without cycle")
+    func authMonitorLifecycleReleasesCleanly() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        weak var weakMonitor: AntigravityAuthMonitor?
+        do {
+            let monitor = AntigravityAuthMonitor()
+            weakMonitor = monitor
+            monitor.start(paths: [dir.path])
+            monitor.stop()
+        }
+        // FSEventStreamInvalidate runs its dispatch-queue cancel handler asynchronously
+        // before invoking context.release(info).
+        for _ in 0..<40 where weakMonitor != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(weakMonitor == nil)
     }
 }

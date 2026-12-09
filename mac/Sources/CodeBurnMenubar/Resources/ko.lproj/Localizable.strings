@@ -866,6 +866,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "%@에서 워밍을 보냈습니다. 새 창이 아직 표시되지 않습니다.";
 "A 5-hour window is already running, so nothing was sent" = "5시간 창이 이미 진행 중이라 아무것도 보내지 않았습니다";
 "The weekly limit is used up, so nothing was sent" = "주간 한도를 모두 사용해 아무것도 보내지 않았습니다";
+"The signed-in Antigravity account changed, so nothing was sent" = "로그인된 Antigravity 계정이 변경되어 아무것도 보내지 않았습니다";
 "Couldn't read Claude usage on %@, so nothing was sent" = "%@에서 Claude 사용량을 읽지 못해 아무것도 보내지 않았습니다";
 "Claude Code isn't installed there" = "그곳에 Claude Code가 설치되어 있지 않습니다";
 "Claude Code didn't answer" = "Claude Code가 응답하지 않았습니다";

@@ -866,6 +866,7 @@
 "Warm sent on %@. The new window isn't showing yet." = "%@ でウォームを送信しました。新しいウィンドウはまだ表示されていません。";
 "A 5-hour window is already running, so nothing was sent" = "5時間ウィンドウがすでに進行中のため、何も送信していません";
 "The weekly limit is used up, so nothing was sent" = "週間上限に達しているため、何も送信していません";
+"The signed-in Antigravity account changed, so nothing was sent" = "サインイン中の Antigravity アカウントが変わったため、何も送信していません";
 "Couldn't read Claude usage on %@, so nothing was sent" = "%@ で Claude の使用量を読み取れなかったため、何も送信していません";
 "Claude Code isn't installed there" = "そこには Claude Code がインストールされていません";
 "Claude Code didn't answer" = "Claude Code が応答しませんでした";
