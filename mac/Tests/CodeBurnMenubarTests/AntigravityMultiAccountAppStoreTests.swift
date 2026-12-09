@@ -1113,4 +1113,299 @@ struct AntigravityMultiAccountAppStoreTests {
         }
         #expect(weakMonitor == nil)
     }
+
+    // MARK: - Single-flight invalidation & supersession regression tests
+
+    private actor FetchGate<Value: Sendable> {
+        private var arrived = false
+        private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
+        private var releaseResult: Result<Value, any Error>?
+        private var releaseWaiter: CheckedContinuation<Value, any Error>?
+
+        func suspend() async throws -> Value {
+            arrived = true
+            let waiters = arrivalWaiters
+            arrivalWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+            if let result = releaseResult {
+                return try result.get()
+            }
+            return try await withCheckedThrowingContinuation { cont in
+                releaseWaiter = cont
+            }
+        }
+
+        func waitForArrival() async {
+            if arrived { return }
+            await withCheckedContinuation { cont in
+                arrivalWaiters.append(cont)
+            }
+        }
+
+        func release(_ result: Result<Value, any Error>) {
+            releaseResult = result
+            if let waiter = releaseWaiter {
+                releaseWaiter = nil
+                waiter.resume(with: result)
+            }
+        }
+    }
+
+    private actor CallCounter {
+        private(set) var count = 0
+
+        func next() -> Int {
+            count += 1
+            return count
+        }
+    }
+
+    @MainActor
+    @Test("in-flight Account A fetch interrupted by switch A -> B is superseded and never reverts store, registry, timeline, or reading log")
+    func inFlightAccountAFetchSupersededBySwitchToB() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = makeIsolatedStore(dir: dir)
+        let aliceUsage = sampleUsage(email: Self.aliceEmail, plan: "Google AI Ultra", fetchedAt: Self.t0)
+        let bobUsage = sampleUsage(email: Self.bobEmail, plan: "Google AI Pro", fetchedAt: Self.t1)
+        let bobReport = try sampleLimitsReport(accountId: Self.bobId, activeAccountId: Self.bobId, plan: "Google AI Pro")
+
+        // Seed Account A as initially active in registry and timeline.
+        _ = await store.antigravityAccountStore.recordUsage(aliceUsage, at: Self.t0)
+        await store.loadAntigravityAccountsRegistry()
+        store.antigravityUsage = aliceUsage
+        store.antigravityLoadState = .loaded
+        store.antigravityLimitsFetcher = { _ in bobReport }
+
+        let gateA = FetchGate<AntigravityUsage>()
+        let calls = CallCounter()
+        store.antigravityUsageFetcher = {
+            let call = await calls.next()
+            if call == 1 {
+                return try await gateA.suspend()
+            }
+            return bobUsage
+        }
+
+        // Start a slow in-flight quota probe for Account A.
+        let staleTaskA = Task { await store.refreshAntigravityReportingSuccess() }
+        await gateA.waitForArrival()
+
+        // While Account A's probe is suspended, Account B becomes active via FSEvents/Keychain.
+        let observedB = await store.antigravityAccountStore.recordActivityObservation(
+            email: Self.bobEmail,
+            source: "auth",
+            cascadeId: nil,
+            at: Self.t1
+        )
+        #expect(observedB == Self.bobId)
+        await store.handleAntigravityActivityAccountChange(observedId: Self.bobId, previousActiveId: Self.aliceId)
+        let switchedOk = await store.refreshAntigravityReportingSuccess(supersedeInFlight: true)
+        #expect(switchedOk)
+
+        // Release stale Account A's response AFTER Account B has already won.
+        await gateA.release(.success(aliceUsage))
+        let staleOk = await staleTaskA.value
+        #expect(!staleOk)
+        #expect(await calls.count == 2)
+
+        // Store must still hold Account B.
+        #expect(store.antigravityLoadState == .loaded)
+        #expect(store.antigravityUsage?.accountId == Self.bobId)
+        #expect(store.activeAntigravityAccountId == Self.bobId)
+
+        // antigravity-accounts.json on disk must retain activeAccountId == B.
+        let persistedRegistry = await AntigravityAccountStore(cacheDir: dir.path).loadRegistry()
+        #expect(persistedRegistry.activeAccountId == Self.bobId)
+
+        // antigravity-account-timeline.jsonl must NOT append a bogus A transition after B.
+        let timelineURL = dir.appendingPathComponent(AntigravityAccountStore.timelineFilename)
+        let timelineLines = try String(contentsOf: timelineURL, encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        let timelineAccounts = try timelineLines.map { line -> String in
+            let obj = try #require(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+            return try #require(obj["account"] as? String)
+        }
+        #expect(timelineAccounts == [Self.aliceId, Self.bobId])
+
+        // antigravity-limit-readings.jsonl must have only Bob's post-switch reading and no stale A reading.
+        let readingsURL = dir.appendingPathComponent("antigravity-limit-readings.jsonl")
+        let readingLines = try String(contentsOf: readingsURL, encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        #expect(readingLines.count == 1)
+        let row = try #require(JSONSerialization.jsonObject(with: Data(readingLines[0].utf8)) as? [String: Any])
+        #expect(row["ok"] as? Bool == true)
+        #expect(row["account"] as? String == Self.bobId)
+    }
+
+    @MainActor
+    @Test("in-flight Account A fetch interrupted by sign-out A -> nil stays .noCredentials with nil usage")
+    func inFlightAccountAFetchSupersededBySignOut() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = makeIsolatedStore(dir: dir)
+        let aliceUsage = sampleUsage(email: Self.aliceEmail, plan: "Google AI Ultra", fetchedAt: Self.t0)
+        _ = await store.antigravityAccountStore.recordUsage(aliceUsage, at: Self.t0)
+        await store.loadAntigravityAccountsRegistry()
+        store.antigravityUsage = aliceUsage
+        store.antigravityLoadState = .loaded
+
+        let gateA = FetchGate<AntigravityUsage>()
+        let calls = CallCounter()
+        store.antigravityUsageFetcher = {
+            let call = await calls.next()
+            if call == 1 {
+                return try await gateA.suspend()
+            }
+            throw AntigravitySubscriptionService.FetchError.disconnected
+        }
+
+        let staleTaskA = Task { await store.refreshAntigravityReportingSuccess() }
+        await gateA.waitForArrival()
+
+        // Sign-out supersedes in-flight A probe and transitions cleanly to .noCredentials.
+        let signOutOk = await store.refreshAntigravityReportingSuccess(supersedeInFlight: true)
+        #expect(!signOutOk)
+        #expect(store.antigravityLoadState == .noCredentials)
+        #expect(store.antigravityUsage == nil)
+
+        // Late Account A HTTP 200 lands after sign-out: must NOT revert store to .loaded.
+        await gateA.release(.success(aliceUsage))
+        let staleOk = await staleTaskA.value
+        #expect(!staleOk)
+        #expect(await calls.count == 2)
+        #expect(store.antigravityLoadState == .noCredentials)
+        #expect(store.antigravityUsage == nil)
+
+        let readingsURL = dir.appendingPathComponent("antigravity-limit-readings.jsonl")
+        #expect(!FileManager.default.fileExists(atPath: readingsURL.path))
+    }
+
+    @MainActor
+    @Test("in-flight pre-sign-in .disconnected fetch interrupted by sign-in recovery nil -> B stays .loaded with no bogus failure")
+    func inFlightDisconnectedFetchSupersededBySignInRecovery() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = makeIsolatedStore(dir: dir)
+        let bobUsage = sampleUsage(email: Self.bobEmail, plan: "Google AI Pro", fetchedAt: Self.t1)
+        let bobReport = try sampleLimitsReport(accountId: Self.bobId, activeAccountId: Self.bobId, plan: "Google AI Pro")
+        store.antigravityLoadState = .noCredentials
+        store.antigravityUsage = nil
+        store.antigravityLimitsFetcher = { _ in bobReport }
+
+        let gatePreSignIn = FetchGate<AntigravityUsage>()
+        let calls = CallCounter()
+        store.antigravityUsageFetcher = {
+            let call = await calls.next()
+            if call == 1 {
+                return try await gatePreSignIn.suspend()
+            }
+            return bobUsage
+        }
+
+        // Start a pre-sign-in probe that will fail with .disconnected.
+        let stalePreSignIn = Task { await store.refreshAntigravityReportingSuccess() }
+        await gatePreSignIn.waitForArrival()
+
+        // User signs into Account B while the pre-sign-in probe is still in flight.
+        let observedB = await store.antigravityAccountStore.recordActivityObservation(
+            email: Self.bobEmail,
+            source: "auth",
+            cascadeId: nil,
+            at: Self.t1
+        )
+        #expect(observedB == Self.bobId)
+        await store.handleAntigravityActivityAccountChange(observedId: Self.bobId, previousActiveId: nil)
+        let recoveredOk = await store.refreshAntigravityReportingSuccess(supersedeInFlight: true)
+        #expect(recoveredOk)
+
+        // Stale pre-sign-in probe throws .disconnected after recovery: must NOT reset state or log failure.
+        await gatePreSignIn.release(.failure(AntigravitySubscriptionService.FetchError.disconnected))
+        let staleOk = await stalePreSignIn.value
+        #expect(!staleOk)
+        #expect(await calls.count == 2)
+
+        #expect(store.antigravityLoadState == .loaded)
+        #expect(store.antigravityUsage?.accountId == Self.bobId)
+        #expect(store.activeAntigravityAccountId == Self.bobId)
+        #expect(store.antigravityError == nil)
+
+        let readingsURL = dir.appendingPathComponent("antigravity-limit-readings.jsonl")
+        let readingLines = try String(contentsOf: readingsURL, encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        #expect(readingLines.count == 1)
+        let row = try #require(JSONSerialization.jsonObject(with: Data(readingLines[0].utf8)) as? [String: Any])
+        #expect(row["ok"] as? Bool == true)
+        #expect(row["account"] as? String == Self.bobId)
+    }
+
+    @MainActor
+    @Test("non-superseding concurrent callers still single-flight deduplicate and auth sign-out during bootstrap triggers supersession")
+    func nonSupersedingCallersStillDeduplicateAndBootstrapAuthSignOut() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = makeIsolatedStore(dir: dir)
+        let aliceUsage = sampleUsage(email: Self.aliceEmail, fetchedAt: Self.t1)
+        let aliceReport = try sampleLimitsReport(accountId: Self.aliceId, activeAccountId: Self.aliceId)
+
+        let gate = FetchGate<AntigravityUsage>()
+        let calls = CallCounter()
+        store.antigravityUsageFetcher = {
+            _ = await calls.next()
+            return try await gate.suspend()
+        }
+        store.antigravityLimitsFetcher = { _ in aliceReport }
+
+        // First caller starts the single-flight bootstrap fetch from .dormant.
+        let t1 = Task { @MainActor in
+            await store.refreshAntigravityReportingSuccess(supersedeInFlight: false)
+        }
+        await gate.waitForArrival()
+        #expect(store.antigravityLoadState == .bootstrapping)
+
+        // While .bootstrapping with no detected account: "auth" sign-out returns true, "view" returns false.
+        let signedOutAttributor = AntigravityActivityAttributor(
+            minIntervalPerPath: 0,
+            detectAccount: { nil }
+        )
+        #expect(!(await signedOutAttributor.reconcileActiveAccount(source: "view", at: Self.t1, store: store)))
+        #expect(await signedOutAttributor.reconcileActiveAccount(source: "auth", at: Self.t1, store: store))
+
+        // Concurrent non-superseding callers join the same in-flight task deterministically (no sleep).
+        let (enteredStream, enteredContinuation) = AsyncStream<Void>.makeStream()
+        let t2 = Task { @MainActor in
+            enteredContinuation.yield()
+            return await store.refreshAntigravityReportingSuccess(supersedeInFlight: false)
+        }
+        let t3 = Task { @MainActor in
+            enteredContinuation.yield()
+            await store.bootstrapAntigravity(supersedeInFlight: false)
+        }
+        var entered = 0
+        for await _ in enteredStream {
+            entered += 1
+            if entered == 2 { break }
+        }
+        enteredContinuation.finish()
+        #expect(await calls.count == 1)
+
+        await gate.release(.success(aliceUsage))
+        let r1 = await t1.value
+        let r2 = await t2.value
+        await t3.value
+        #expect(r1)
+        #expect(r2)
+        #expect(await calls.count == 1)
+
+        let readingsURL = dir.appendingPathComponent("antigravity-limit-readings.jsonl")
+        let readingLines = try String(contentsOf: readingsURL, encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        #expect(readingLines.count == 1)
+    }
 }

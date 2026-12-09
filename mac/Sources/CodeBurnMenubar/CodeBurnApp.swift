@@ -285,7 +285,9 @@ actor AntigravityActivityAttributor {
             switch state.loadState {
             case .loaded, .loading, .transientFailure:
                 return true
-            case .notBootstrapped, .dormant, .bootstrapping, .noCredentials, .failed, .terminalFailure:
+            case .bootstrapping:
+                return source == "auth"
+            case .notBootstrapped, .dormant, .noCredentials, .failed, .terminalFailure:
                 return false
             }
         }
@@ -348,7 +350,7 @@ actor AntigravityActivityAttributor {
             )
             if state.loadState != .notBootstrapped {
                 await MainActor.run { onAccountRefreshTriggered?() }
-                _ = await store.refreshAntigravityReportingSuccess()
+                _ = await store.refreshAntigravityReportingSuccess(supersedeInFlight: true)
             }
         } else {
             await store.loadAntigravityAccountsRegistry()
@@ -1274,7 +1276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
             )
             guard changed else { return }
             self.lastAntigravityRefreshAt = Date()
-            _ = await self.store.refreshAntigravityReportingSuccess()
+            _ = await self.store.refreshAntigravityReportingSuccess(supersedeInFlight: true)
         }
     }
 
@@ -1324,7 +1326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
                 now: checkNow
             ) else { return }
             self.lastAntigravityRefreshAt = checkNow
-            _ = await self.store.refreshAntigravityReportingSuccess()
+            _ = await self.store.refreshAntigravityReportingSuccess(supersedeInFlight: changed)
         }
     }
 

@@ -453,7 +453,7 @@ final class AntigravityWarmer {
         defer { isWarming = false }
         agyPath = AntigravityInstall.agyPath()
 
-        await store.refreshAntigravity()
+        await store.refreshAntigravity(supersedeInFlight: true)
         guard let usage = store.antigravityUsage, now().timeIntervalSince(usage.fetchedAt) < 120 else {
             let currentAccountId = store.antigravityUsage?.accountId
             return record(groups.sorted().map {
@@ -512,7 +512,7 @@ final class AntigravityWarmer {
         }
         if !sent.isEmpty {
             // Success is a window that now reads as running, with its reset.
-            await store.refreshAntigravity()
+            await store.refreshAntigravity(supersedeInFlight: true)
             let after = store.antigravityUsage
             if let after { track(after, now: now()) }
             for index in results.indices where results[index].outcome == "started" {

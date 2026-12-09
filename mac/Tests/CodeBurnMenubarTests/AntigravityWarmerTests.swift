@@ -384,4 +384,161 @@ struct AntigravityWarmerTests {
                 == L("The signed-in Antigravity account changed, so nothing was sent")
         )
     }
+
+    private actor WarmFetchGate {
+        private var arrived = false
+        private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
+        private var releaseResult: Result<AntigravityUsage, any Error>?
+        private var releaseWaiter: CheckedContinuation<AntigravityUsage, any Error>?
+
+        func suspend() async throws -> AntigravityUsage {
+            arrived = true
+            let waiters = arrivalWaiters
+            arrivalWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+            if let result = releaseResult {
+                return try result.get()
+            }
+            return try await withCheckedThrowingContinuation { cont in
+                releaseWaiter = cont
+            }
+        }
+
+        func waitForArrival() async {
+            if arrived { return }
+            await withCheckedContinuation { cont in
+                arrivalWaiters.append(cont)
+            }
+        }
+
+        func release(_ result: Result<AntigravityUsage, any Error>) {
+            releaseResult = result
+            if let waiter = releaseWaiter {
+                releaseWaiter = nil
+                waiter.resume(with: result)
+            }
+        }
+    }
+
+    private actor WarmCallCounter {
+        private(set) var count = 0
+
+        func next() -> Int {
+            count += 1
+            return count
+        }
+    }
+
+    @MainActor
+    @Test("warm supersedes stale in-flight Account A probe, observes switch to B, aborts with account_changed, and stale A does not corrupt store")
+    func warmSupersedesStaleInFlightProbeAndAbortsOnAccountChange() async throws {
+        let (defaults, suite) = TestDefaults.make("AntigravityWarmerTests.\(#function)")
+        defer { TestDefaults.forget(suite) }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codeburn-ag-warmer-supersede-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let now = Date()
+        let accA = AntigravityAccountIdentity.accountId(forEmail: "alice@example.com")
+        let accB = AntigravityAccountIdentity.accountId(forEmail: "bob@example.com")
+
+        let idleA = AntigravityUsage(
+            details: [],
+            plan: "Google AI Ultra",
+            fetchedAt: now,
+            groups: [
+                AntigravityUsage.Group(
+                    id: "gemini",
+                    name: "Gemini Models",
+                    models: ["Gemini 3.8 Flash"],
+                    fiveHour: .init(remainingFraction: 1.0, resetsAt: nil),
+                    weekly: .init(remainingFraction: 0.9, resetsAt: now.addingTimeInterval(5 * 86_400))
+                ),
+            ],
+            source: .local,
+            accountEmail: "alice@example.com",
+            accountId: accA
+        )
+        let freshB = AntigravityUsage(
+            details: [],
+            plan: "Google AI Pro",
+            fetchedAt: now,
+            groups: [
+                AntigravityUsage.Group(
+                    id: "gemini",
+                    name: "Gemini Models",
+                    models: ["Gemini 3.8 Flash"],
+                    fiveHour: .init(remainingFraction: 1.0, resetsAt: nil),
+                    weekly: .init(remainingFraction: 0.9, resetsAt: now.addingTimeInterval(5 * 86_400))
+                ),
+            ],
+            source: .local,
+            accountEmail: "bob@example.com",
+            accountId: accB
+        )
+
+        let store = AppStore()
+        store.suppressRefreshesForTesting()
+        store.antigravityAccountStore = AntigravityAccountStore(cacheDir: dir.path)
+        store.antigravityLimitReadingLog = ClaudeLimitReadingLog(
+            path: dir.appendingPathComponent("antigravity-limit-readings.jsonl").path
+        )
+        _ = await store.antigravityAccountStore.recordUsage(idleA, at: now.addingTimeInterval(-60))
+        await store.loadAntigravityAccountsRegistry()
+        store.antigravityUsage = idleA
+        store.antigravityLoadState = .loaded
+
+        let warmer = AntigravityWarmer(defaults: defaults)
+        warmer.update { prefs in
+            prefs.schedule.autoEnabled = true
+            prefs.groups = ["gemini"]
+        }
+        warmer.store = store
+
+        let gateA = WarmFetchGate()
+        let calls = WarmCallCounter()
+        store.antigravityUsageFetcher = {
+            let call = await calls.next()
+            if call == 1 {
+                return try await gateA.suspend()
+            }
+            return freshB
+        }
+
+        // Start a stale in-flight Account A refresh before the signed-in account switches to B.
+        let staleTaskA = Task { await store.refreshAntigravityReportingSuccess() }
+        await gateA.waitForArrival()
+
+        // Warmer runs for expectedAccountId == accA: MUST supersede stale A, read fresh B,
+        // and abort with account_changed without ever invoking agy.
+        let results = await warmer.warm(
+            groups: ["gemini"],
+            trigger: "auto",
+            expectedAccountId: accA,
+            now: { now }
+        )
+
+        let entry = try #require(results.first)
+        #expect(results.count == 1)
+        #expect(entry.trigger == "auto")
+        #expect(entry.group == "gemini")
+        #expect(entry.outcome == "skipped")
+        #expect(entry.reason == "account_changed")
+        #expect(entry.accountId == accB)
+        #expect(await calls.count == 2)
+        #expect(store.antigravityUsage?.accountId == accB)
+
+        // Stale Account A probe completes afterward: MUST NOT corrupt store or persisted registry.
+        await gateA.release(.success(idleA))
+        let staleOk = await staleTaskA.value
+        #expect(!staleOk)
+        #expect(store.antigravityUsage?.accountId == accB)
+        #expect(store.activeAntigravityAccountId == accB)
+        let persistedRegistry = await AntigravityAccountStore(cacheDir: dir.path).loadRegistry()
+        #expect(persistedRegistry.activeAccountId == accB)
+    }
 }

@@ -2593,10 +2593,18 @@ final class AppStore {
         antigravityAccountsRegistry = await antigravityAccountStore.snapshot()
     }
 
+    private func invalidateInFlightAntigravityRefresh() {
+        antigravityRefreshGen &+= 1
+        antigravityRefreshTask?.cancel()
+        antigravityRefreshTask = nil
+        antigravityRefreshTaskGen = nil
+    }
+
     /// Reconciles an FSEvents / Keychain-observed active account change before
     /// live quota finishes refreshing, clearing stale live usage from the old
     /// account so Plan never flashes Account A's bars or sessions while Account B loads.
     func handleAntigravityActivityAccountChange(observedId: String, previousActiveId: String?) async {
+        invalidateInFlightAntigravityRefresh()
         let effectivePrevious = previousActiveId ?? lastKnownActiveAntigravityAccountId
         antigravityAccountsRegistry = await antigravityAccountStore.snapshot()
         if let currentLiveId = antigravityUsage?.accountId, currentLiveId != observedId {
@@ -2664,6 +2672,7 @@ final class AppStore {
         previousActiveId: String?,
         generation: Int
     ) async {
+        guard generation == antigravityRefreshGen && !Task.isCancelled else { return }
         antigravityUsage = usage
         antigravityError = nil
         antigravityLoadState = .loaded
@@ -2671,11 +2680,13 @@ final class AppStore {
         let storeRef = antigravityAccountStore
         let readingLog = antigravityLimitReadingLog
         _ = await storeRef.recordUsage(usage)
+        guard generation == antigravityRefreshGen && !Task.isCancelled else { return }
         await AntigravityLimitReadingLog.record(usage, log: readingLog)
 
-        guard generation == antigravityRefreshGen else { return }
-        antigravityAccountsRegistry = await storeRef.snapshot()
-        guard generation == antigravityRefreshGen else { return }
+        guard generation == antigravityRefreshGen && !Task.isCancelled else { return }
+        let snapshot = await storeRef.snapshot()
+        guard generation == antigravityRefreshGen && !Task.isCancelled else { return }
+        antigravityAccountsRegistry = snapshot
 
         let newActiveId = usage.accountId.flatMap { $0.isEmpty ? nil : $0 }
             ?? AntigravityAccountIdentity.optionalAccountId(forEmail: usage.accountEmail)
@@ -2689,9 +2700,15 @@ final class AppStore {
         }
     }
 
-    private func runAntigravityRefreshSingleFlight(isBootstrap: Bool) async -> Bool {
+    private func runAntigravityRefreshSingleFlight(
+        isBootstrap: Bool,
+        supersedeInFlight: Bool = false
+    ) async -> Bool {
+        if supersedeInFlight {
+            invalidateInFlightAntigravityRefresh()
+        }
         let gen = antigravityRefreshGen
-        if let task = antigravityRefreshTask, antigravityRefreshTaskGen == gen {
+        if !supersedeInFlight, let task = antigravityRefreshTask, antigravityRefreshTaskGen == gen {
             return await task.value
         }
         let previousActiveId = lastKnownActiveAntigravityAccountId
@@ -2704,7 +2721,7 @@ final class AppStore {
         }
         let task = Task<Bool, Never> { [weak self] in
             defer {
-                if let self, self.antigravityRefreshGen == gen {
+                if let self, self.antigravityRefreshTaskGen == gen {
                     self.antigravityRefreshTask = nil
                     self.antigravityRefreshTaskGen = nil
                 }
@@ -2712,19 +2729,20 @@ final class AppStore {
             guard let self else { return false }
             do {
                 let usage = try await fetcher()
-                guard gen == self.antigravityRefreshGen else { return false }
+                guard gen == self.antigravityRefreshGen && !Task.isCancelled else { return false }
                 await self.recordAndApplyAntigravityUsage(usage, previousActiveId: previousActiveId, generation: gen)
+                guard gen == self.antigravityRefreshGen && !Task.isCancelled else { return false }
                 return self.antigravityLoadState == .loaded
             } catch let err as AntigravitySubscriptionService.FetchError {
-                guard gen == self.antigravityRefreshGen else { return false }
+                guard gen == self.antigravityRefreshGen && !Task.isCancelled else { return false }
                 await AntigravityLimitReadingLog.recordFailure(err, accountId: previousActiveId, log: readingLog)
-                guard gen == self.antigravityRefreshGen else { return false }
+                guard gen == self.antigravityRefreshGen && !Task.isCancelled else { return false }
                 self.applyAntigravityFetchError(err)
                 return false
             } catch {
-                guard gen == self.antigravityRefreshGen else { return false }
+                guard gen == self.antigravityRefreshGen && !Task.isCancelled else { return false }
                 await AntigravityLimitReadingLog.recordFailure(error, accountId: previousActiveId, log: readingLog)
-                guard gen == self.antigravityRefreshGen else { return false }
+                guard gen == self.antigravityRefreshGen && !Task.isCancelled else { return false }
                 self.antigravityError = self.sanitizeForUI(error.localizedDescription)
                 self.antigravityLoadState = .failed
                 return false
@@ -2738,23 +2756,23 @@ final class AppStore {
     /// No credential dance at all: discovery is `ps` + loopback probes of the
     /// local language server, so the first refresh tick activates dormant
     /// state, like Kimi/Gemini/Copilot.
-    func bootstrapAntigravity() async {
-        _ = await runAntigravityRefreshSingleFlight(isBootstrap: true)
+    func bootstrapAntigravity(supersedeInFlight: Bool = false) async {
+        _ = await runAntigravityRefreshSingleFlight(isBootstrap: true, supersedeInFlight: supersedeInFlight)
     }
 
-    func refreshAntigravity() async {
-        _ = await refreshAntigravityReportingSuccess()
+    func refreshAntigravity(supersedeInFlight: Bool = false) async {
+        _ = await refreshAntigravityReportingSuccess(supersedeInFlight: supersedeInFlight)
     }
 
     @discardableResult
-    func refreshAntigravityReportingSuccess() async -> Bool {
+    func refreshAntigravityReportingSuccess(supersedeInFlight: Bool = false) async -> Bool {
         if case .dormant = antigravityLoadState {
-            return await runAntigravityRefreshSingleFlight(isBootstrap: true)
+            return await runAntigravityRefreshSingleFlight(isBootstrap: true, supersedeInFlight: supersedeInFlight)
         }
         // Only an explicit Disconnect stops the cadence probe; there is no
         // credential file to poll for, the probe IS the availability check.
         if case .notBootstrapped = antigravityLoadState { return false }
-        return await runAntigravityRefreshSingleFlight(isBootstrap: false)
+        return await runAntigravityRefreshSingleFlight(isBootstrap: false, supersedeInFlight: supersedeInFlight)
     }
 
     /// Synchronously starts (or coalesces onto) a per-account limits fetch so
@@ -2849,10 +2867,7 @@ final class AppStore {
     }
 
     func disconnectAntigravity() {
-        antigravityRefreshGen &+= 1
-        antigravityRefreshTask?.cancel()
-        antigravityRefreshTask = nil
-        antigravityRefreshTaskGen = nil
+        invalidateInFlightAntigravityRefresh()
         antigravityLimitsGeneration &+= 1
         antigravityLimitsTask?.cancel()
         antigravityLimitsTask = nil
