@@ -1016,3 +1016,12 @@
 "Viewing cached account — sign in to this account to warm" = "正在查看缓存账号 — 登录此账号后才能预热";
 "Viewing pre-tracking logs" = "正在查看追踪前日志";
 "Viewing pre-tracking logs · Active: %@" = "正在查看追踪前日志 · 当前：%@";
+
+/* Codex sessions */
+"No Codex sessions in the last seven days" = "过去七天没有 Codex 会话";
+"ChatGPT asked CodeBurn to slow down" = "ChatGPT 要求 CodeBurn 放慢请求";
+"Codex needed to be reconnected" = "Codex 需要重新连接";
+"ChatGPT's answer could not be read" = "无法读取 ChatGPT 的响应";
+"ChatGPT reported no limit windows" = "ChatGPT 未报告任何限额窗口";
+"Keep Codex session numbers live while Codex is working" = "Codex 工作时保持会话数据实时更新";
+"Checks your Codex quota every 2 minutes while Codex is working and for 10 minutes after. Nothing runs while idle." = "Codex 工作期间及之后 10 分钟内，每 2 分钟检查一次 Codex 配额。空闲时不运行。";

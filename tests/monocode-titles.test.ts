@@ -51,6 +51,7 @@ withSqlite('readMonocodeTitles', () => {
     insert.run('5', 'claude', 'claude · No provider id', null, 5)
     db.close()
     expect([...readMonocodeTitles(path)]).toEqual([['abc', 'New name']])
+    expect([...readMonocodeTitles(path, 'codex')]).toEqual([['xyz', 'Not Claude']])
   })
 
   it('is empty when Monocode is not installed or its database has another shape', () => {

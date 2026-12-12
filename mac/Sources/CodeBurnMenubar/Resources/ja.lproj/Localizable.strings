@@ -1018,3 +1018,12 @@
 "Viewing cached account — sign in to this account to warm" = "キャッシュ済みアカウントを表示中 — ウォームするにはこのアカウントにサインインしてください";
 "Viewing pre-tracking logs" = "追跡前のログを表示中";
 "Viewing pre-tracking logs · Active: %@" = "追跡前のログを表示中 · 使用中: %@";
+
+/* Codex sessions */
+"No Codex sessions in the last seven days" = "過去7日間にCodexセッションはありません";
+"ChatGPT asked CodeBurn to slow down" = "ChatGPTがCodeBurnに間隔を空けるよう求めました";
+"Codex needed to be reconnected" = "Codexの再接続が必要でした";
+"ChatGPT's answer could not be read" = "ChatGPTの応答を読み取れませんでした";
+"ChatGPT reported no limit windows" = "ChatGPTが上限ウィンドウを返しませんでした";
+"Keep Codex session numbers live while Codex is working" = "Codexの作業中はセッションの数値を最新に保つ";
+"Checks your Codex quota every 2 minutes while Codex is working and for 10 minutes after. Nothing runs while idle." = "Codexの作業中とその後10分間、2分ごとにCodexのクォータを確認します。待機中は何も実行しません。";

@@ -33,12 +33,15 @@ export function monocodeTitle(raw: string, harness: string): string | null {
   return stripped
 }
 
-type Memo = { path: string; stamp: string; titles: Map<string, string> }
-let memo: Memo | null = null
+type Memo = { path: string; harness: string; stamp: string; titles: Map<string, string> }
+const memos = new Map<string, Memo>()
 
-/// Claude session id → Monocode's title for it. Empty when Monocode is not
+/// Provider session id → Monocode's title for it. Empty when Monocode is not
 /// installed, SQLite is unavailable, or the database cannot be read.
-export function readMonocodeTitles(path = monocodeDatabasePath()): Map<string, string> {
+export function readMonocodeTitles(
+  path = monocodeDatabasePath(),
+  harness: 'claude' | 'codex' = 'claude',
+): Map<string, string> {
   let stamp: string
   try {
     // The database and its write-ahead log: a rename lands in the log first.
@@ -49,7 +52,9 @@ export function readMonocodeTitles(path = monocodeDatabasePath()): Map<string, s
   } catch {
     return new Map()
   }
-  if (memo && memo.path === path && memo.stamp === stamp) return memo.titles
+  const memoKey = `${path}\0${harness}`
+  const memo = memos.get(memoKey)
+  if (memo && memo.stamp === stamp) return memo.titles
   if (!isSqliteAvailable()) return new Map()
 
   const titles = new Map<string, string>()
@@ -59,8 +64,9 @@ export function readMonocodeTitles(path = monocodeDatabasePath()): Map<string, s
     // Oldest first, so a session id Monocode re-used keeps its newest title.
     const rows = db.query<{ id: unknown; title: unknown; harness: unknown }>(
       `SELECT provider_session_id AS id, title, harness FROM sessions
-       WHERE provider_session_id IS NOT NULL AND harness = 'claude'
+       WHERE provider_session_id IS NOT NULL AND harness = ?
        ORDER BY updated_at`,
+      [harness],
     )
     for (const row of rows) {
       if (typeof row.id !== 'string' || typeof row.title !== 'string' || typeof row.harness !== 'string') continue
@@ -72,6 +78,6 @@ export function readMonocodeTitles(path = monocodeDatabasePath()): Map<string, s
   } finally {
     try { db?.close() } catch {}
   }
-  memo = { path, stamp, titles }
+  memos.set(memoKey, { path, harness, stamp, titles })
   return titles
 }

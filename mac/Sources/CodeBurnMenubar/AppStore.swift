@@ -209,6 +209,15 @@ final class AppStore {
 
     var codexUsage: CodexUsage?
     var codexError: String?
+    /// Codex 5-hour sessions and weeks from `codeburn limits --provider codex`.
+    /// Nil until the first answer, and while Codex is not connected.
+    var codexLimits: ClaudeLimitsReport?
+    var codexLimitsError: String?
+    @ObservationIgnored private var codexLimitsTask: Task<Void, Never>?
+    @ObservationIgnored private var codexLimitsFetchedAt: Date?
+    @ObservationIgnored private var codexLimitsGeneration: UInt64 = 0
+    /// A CLI without `limits --provider codex` is asked again only after this.
+    @ObservationIgnored private var codexLimitsRetryAfter: Date?
     var codexLoadState: SubscriptionLoadState = (
         CodexCredentialStore.isBootstrapCompleted || CodexCredentialStore.hasCredentialSource
     ) ? .dormant : .notBootstrapped
@@ -323,7 +332,21 @@ final class AppStore {
         try await DataClient.fetchClaudeLimits(retryFailedDevices: retryFailedDevices)
     }
     @ObservationIgnored var codexQuotaFetcher: @Sendable () async throws -> CodexUsage? = {
-        try await CodexSubscriptionService.refreshIfBootstrapped()
+        // Every check lands in the reading log, failures with their reason,
+        // so `codeburn limits --provider codex` can tell a gap from idle time.
+        do {
+            let usage = try await CodexSubscriptionService.refreshIfBootstrapped()
+            if let usage { await CodexLimitReadingLog.record(usage) }
+            return usage
+        } catch {
+            let accountId = try? CodexCredentialStore.currentRecord()?.accountId
+            await CodexLimitReadingLog.recordFailure(error, accountId: accountId)
+            throw error
+        }
+    }
+    /// `codeburn limits --provider codex`, injectable for tests.
+    @ObservationIgnored var codexLimitsFetcher: @Sendable () async throws -> ClaudeLimitsReport = {
+        try await DataClient.fetchCodexLimits()
     }
     @ObservationIgnored var claudeQuotaBootstrapChecker: @Sendable () -> Bool = {
         ClaudeCredentialStore.isBootstrapCompleted
@@ -1867,10 +1890,55 @@ final class AppStore {
 
     // MARK: - Codex
 
+    /// Refreshes `codexLimits`, at most once per `minAge` unless forced.
+    /// Single-flight: a call while one is running waits for that one.
+    func refreshCodexLimits(force: Bool = false, minAge: TimeInterval = 60) async {
+        guard codexQuotaBootstrapChecker() || codexUsage != nil else {
+            codexLimits = nil
+            return
+        }
+        if let task = codexLimitsTask {
+            await task.value
+            if !force { return }
+        }
+        if !force, let fetchedAt = codexLimitsFetchedAt, Date().timeIntervalSince(fetchedAt) < minAge { return }
+        if let retryAfter = codexLimitsRetryAfter, Date() < retryAfter { return }
+        codexLimitsGeneration &+= 1
+        let generation = codexLimitsGeneration
+        let fetcher = codexLimitsFetcher
+        let task = Task { [weak self] in
+            do {
+                let report = try await fetcher()
+                guard let self, !Task.isCancelled, self.codexLimitsGeneration == generation else { return }
+                guard self.codexQuotaBootstrapChecker() || self.codexUsage != nil else { return }
+                self.codexLimits = report
+                self.codexLimitsError = nil
+                self.codexLimitsRetryAfter = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, !Task.isCancelled, self.codexLimitsGeneration == generation else { return }
+                // Keep the last good answer on screen; an older CLI without
+                // `--provider codex` is not re-spawned on every reading.
+                self.codexLimitsError = self.sanitizeForUI(error.localizedDescription)
+                if case DataClientError.nonZeroExit = error {
+                    self.codexLimitsRetryAfter = Date().addingTimeInterval(10 * 60)
+                }
+            }
+        }
+        codexLimitsTask = task
+        codexLimitsFetchedAt = Date()
+        await task.value
+        if codexLimitsGeneration == generation {
+            codexLimitsTask = nil
+        }
+    }
+
     func bootstrapCodex() async {
         codexLoadState = .bootstrapping
         do {
             let usage = try await CodexSubscriptionService.bootstrap()
+            await CodexLimitReadingLog.record(usage)
             codexUsage = usage
             codexError = nil
             codexLoadState = .loaded
@@ -1878,9 +1946,14 @@ final class AppStore {
             // A bootstrap is the far side of a gap, so this fetch only seeds a
             // baseline — the same discipline `bootstrapSubscription` uses.
             await detectCodexEarlyResets(baselineIsTrusted: false)
+            Task { [weak self] in await self?.refreshCodexLimits(force: true) }
         } catch let err as CodexSubscriptionService.FetchError {
+            let accountId = codexUsage?.accountId ?? (try? CodexCredentialStore.currentRecord()?.accountId)
+            await CodexLimitReadingLog.recordFailure(err, accountId: accountId)
             applyCodexFetchError(err)
         } catch {
+            let accountId = codexUsage?.accountId ?? (try? CodexCredentialStore.currentRecord()?.accountId)
+            await CodexLimitReadingLog.recordFailure(error, accountId: accountId)
             codexError = sanitizeForUI(error.localizedDescription)
             codexLoadState = .failed
         }
@@ -1968,6 +2041,13 @@ final class AppStore {
         codexUsage = nil
         codexError = nil
         codexLoadState = .notBootstrapped
+        codexLimitsGeneration &+= 1
+        codexLimitsTask?.cancel()
+        codexLimitsTask = nil
+        codexLimitsFetchedAt = nil
+        codexLimitsRetryAfter = nil
+        codexLimits = nil
+        codexLimitsError = nil
         earlyQuotaResetMonitor.forget(providerID: CapacityDockProvider.codex.rawValue)
         // Same reason the snapshot store is wiped on the Claude side: a
         // reconnect under a different account must baseline again rather than

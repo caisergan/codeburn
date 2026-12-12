@@ -1014,3 +1014,12 @@
 "Viewing cached account — sign in to this account to warm" = "正在檢視快取帳號 — 登入此帳號後才能預熱";
 "Viewing pre-tracking logs" = "正在檢視追蹤前日誌";
 "Viewing pre-tracking logs · Active: %@" = "正在檢視追蹤前日誌 · 使用中：%@";
+
+/* Codex sessions */
+"No Codex sessions in the last seven days" = "過去七天沒有 Codex 會話";
+"ChatGPT asked CodeBurn to slow down" = "ChatGPT 要求 CodeBurn 放慢請求";
+"Codex needed to be reconnected" = "Codex 需要重新連線";
+"ChatGPT's answer could not be read" = "無法讀取 ChatGPT 的回應";
+"ChatGPT reported no limit windows" = "ChatGPT 未回報任何限額視窗";
+"Keep Codex session numbers live while Codex is working" = "Codex 工作時保持會話資料即時更新";
+"Checks your Codex quota every 2 minutes while Codex is working and for 10 minutes after. Nothing runs while idle." = "Codex 工作期間及之後 10 分鐘內，每 2 分鐘檢查一次 Codex 配額。閒置時不執行。";

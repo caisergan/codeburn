@@ -449,6 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         capacityDockController = nil
         AntigravityActivity.monitor.onFileWrite = nil
         AntigravityActivity.monitor.stop()
+        CodexActivity.monitor.stop()
         antigravityAuthMonitor.onAuthChange = nil
         antigravityAuthMonitor.stop()
         if let providerSettingsObserver {
@@ -509,6 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         // Claude session numbers: watch for transcript writes, carry the old
         // snapshot history into the reading log once, then load the report.
         ClaudeActivityMonitor.shared.start()
+        CodexActivity.monitor.start(paths: CodexActivity.watchedDirectories())
         AntigravityActivity.monitor.onFileWrite = { [weak self, antigravityActivityAttributor, store] path, at in
             Task {
                 await antigravityActivityAttributor.handleFileWrite(
@@ -532,6 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
             await store.loadAntigravityAccountsRegistry()
             await ClaudeLimitReadingLog.shared.importSnapshotsIfNeeded()
             await store.refreshClaudeLimits(force: true)
+            await store.refreshCodexLimits(force: true)
         }
         // #868 experiment: restore only the activation half of the #147 fix.
         // Packaged builds ship LSUIElement=true, so the policy is .accessory
@@ -825,6 +828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         // so a burst of payload refreshes costs one limits query a minute.
         Task { [store] in
             await store.refreshClaudeLimits()
+            await store.refreshCodexLimits()
             await store.refreshAntigravityLimits()
         }
     }
@@ -1162,6 +1166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
             // A new reading (or a logged failure) changes the session numbers.
             await store.refreshClaudeLimits(force: true)
         }
+        if shouldRefreshCodex {
+            await store.refreshCodexLimits(force: true)
+        }
         await store.quotaCrossingMonitor.record(windows: store.quotaWindows)
         return true
     }
@@ -1433,6 +1440,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         }
     }
 
+    /// Codex's counterpart: its quota every 2 minutes (5 in Low Power Mode)
+    /// while Codex wrote a rollout in the last 10 minutes, whatever the usage
+    /// refresh cadence, Manual included. Each read is logged, and refreshes
+    /// the session numbers.
+    private func runCodexLiveReadingIfDue(now: Date = Date()) {
+        CodexActivity.monitor.start(paths: CodexActivity.watchedDirectories())
+        let backoffUntil: Date? = if case let .transientFailure(retryAt) = store.codexLoadState { retryAt } else { nil }
+        guard QuotaRefreshDecision.claudeLiveReadingDue(
+            enabled: CodexLiveReadingPreference.isEnabled(),
+            connected: store.codexQuotaBootstrapChecker() || store.codexUsage != nil,
+            lastClaudeWriteAt: CodexActivity.monitor.lastWriteAt,
+            lastAttemptAt: lastCodexRefreshAt,
+            backoffUntil: backoffUntil,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            now: now
+        ) else { return }
+        lastCodexRefreshAt = now
+        Task { [weak self] in
+            _ = await self?.refreshLiveQuotaProgressIfDue(forceCodex: true)
+        }
+    }
+
     /// Antigravity's counterpart: its quota every 2 minutes (5 in Low Power
     /// Mode) while the app, `agy` or the IDE wrote a conversation in the last
     /// 10 minutes, whatever the usage refresh cadence. Each read is logged,
@@ -1502,6 +1531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
     private func runRefreshLoopTick(reason: String, forcePayload: Bool = false, forceQuota: Bool = false) {
         refreshLoopHeartbeatAt = Date()
         runClaudeLiveReadingIfDue()
+        runCodexLiveReadingIfDue()
         runAntigravityLiveReadingIfDue()
         // Display sleep without system sleep (clamshell displays off, screen
         // saver energy settings) otherwise keeps the full spawn cadence running
@@ -2325,6 +2355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
             refreshLiveQuotaProgressForPopoverOpen()
             Task { [store] in
                 await store.refreshClaudeLimits(minAge: 30)
+                await store.refreshCodexLimits(minAge: 30)
                 await store.refreshAntigravityLimits(minAge: 30)
             }
         }

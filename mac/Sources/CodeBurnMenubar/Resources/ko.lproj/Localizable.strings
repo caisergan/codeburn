@@ -1018,3 +1018,12 @@
 "Viewing cached account — sign in to this account to warm" = "캐시된 계정 보는 중 — 예열하려면 이 계정으로 로그인하세요";
 "Viewing pre-tracking logs" = "추적 전 로그 보는 중";
 "Viewing pre-tracking logs · Active: %@" = "추적 전 로그 보는 중 · 활성: %@";
+
+/* Codex sessions */
+"No Codex sessions in the last seven days" = "지난 7일 동안 Codex 세션이 없습니다";
+"ChatGPT asked CodeBurn to slow down" = "ChatGPT가 CodeBurn에 요청 속도를 줄이라고 했습니다";
+"Codex needed to be reconnected" = "Codex를 다시 연결해야 했습니다";
+"ChatGPT's answer could not be read" = "ChatGPT의 응답을 읽을 수 없었습니다";
+"ChatGPT reported no limit windows" = "ChatGPT가 한도 창을 보고하지 않았습니다";
+"Keep Codex session numbers live while Codex is working" = "Codex가 작업하는 동안 세션 수치를 실시간으로 유지";
+"Checks your Codex quota every 2 minutes while Codex is working and for 10 minutes after. Nothing runs while idle." = "Codex가 작업하는 동안과 그 후 10분 동안 2분마다 Codex 할당량을 확인합니다. 유휴 상태에서는 아무것도 실행하지 않습니다.";

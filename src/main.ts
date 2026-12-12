@@ -3402,16 +3402,16 @@ program
 
 program
   .command('limits')
-  .description('Claude or Antigravity 5-hour sessions and weeks: spend at API prices against limit use (reads the menubar\'s limit readings; no network calls without --devices)')
+  .description('Claude, Codex or Antigravity 5-hour sessions and weeks: spend at API prices against limit use (reads the menubar\'s limit readings and local session logs; no network calls without --devices)')
   .option('--format <format>', 'Output format: table, json', 'table')
-  .option('--provider <provider>', 'Provider: claude, antigravity (one report per quota group)', 'claude')
+  .option('--provider <provider>', 'Provider: claude, codex, antigravity', 'claude')
   .option('--account <id>', 'Antigravity account id (or "legacy") when --provider antigravity')
   .option('--devices', 'First fetch the latest Claude spend from paired devices (network); otherwise their cached data is used')
   .option('--retry-failed', 'With --devices: also ask devices whose last attempt failed, without waiting out the retry backoff')
   .action(async (opts) => {
     assertFormat(opts.format, ['table', 'json'], 'limits')
-    if (opts.provider !== 'claude' && opts.provider !== 'antigravity') {
-      process.stderr.write(`codeburn limits: --provider must be claude or antigravity, not "${opts.provider}"\n`)
+    if (opts.provider !== 'claude' && opts.provider !== 'codex' && opts.provider !== 'antigravity') {
+      process.stderr.write(`codeburn limits: --provider must be claude, codex or antigravity, not "${opts.provider}"\n`)
       process.exitCode = 1
       return
     }
@@ -3422,6 +3422,16 @@ program
     }
     const { buildLimitsReport, renderLimitsTable } = await import('./claude-limits-report.js')
     await loadPricing()
+    if (opts.provider === 'codex') {
+      const { buildCodexLimitsReport } = await import('./codex-limits.js')
+      const report = await buildCodexLimitsReport()
+      if (opts.format === 'json') {
+        process.stdout.write(JSON.stringify(report, null, 2) + '\n')
+        return
+      }
+      process.stdout.write(await renderLimitsTable(report) + '\n')
+      return
+    }
     if (opts.provider === 'antigravity') {
       const { buildAntigravityLimitsReport } = await import('./antigravity-limits.js')
       const report = await buildAntigravityLimitsReport(new Date(), {

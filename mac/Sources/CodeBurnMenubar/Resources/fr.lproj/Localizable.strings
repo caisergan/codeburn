@@ -1018,3 +1018,12 @@
 "Viewing cached account — sign in to this account to warm" = "Compte en cache — connectez-vous à ce compte pour préchauffer";
 "Viewing pre-tracking logs" = "Journaux avant suivi";
 "Viewing pre-tracking logs · Active: %@" = "Journaux avant suivi · Actif : %@";
+
+/* Codex sessions */
+"No Codex sessions in the last seven days" = "Aucune session Codex ces sept derniers jours";
+"ChatGPT asked CodeBurn to slow down" = "ChatGPT a demandé à CodeBurn de ralentir";
+"Codex needed to be reconnected" = "Codex devait être reconnecté";
+"ChatGPT's answer could not be read" = "La réponse de ChatGPT était illisible";
+"ChatGPT reported no limit windows" = "ChatGPT n'a signalé aucune fenêtre de limite";
+"Keep Codex session numbers live while Codex is working" = "Garder les chiffres de session Codex à jour pendant que Codex travaille";
+"Checks your Codex quota every 2 minutes while Codex is working and for 10 minutes after. Nothing runs while idle." = "Vérifie votre quota Codex toutes les 2 minutes pendant que Codex travaille et 10 minutes après. Rien ne tourne au repos.";

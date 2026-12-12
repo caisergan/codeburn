@@ -797,7 +797,12 @@ struct ClaudeSessionsList: View {
             .padding(.top, 8)
 
             if sessions.isEmpty {
-                Text(provider == .antigravity ? L("No Antigravity sessions in the last seven days") : L("No Claude sessions in the last seven days"))
+                let emptyMessage: String = switch provider {
+                case .claude: L("No Claude sessions in the last seven days")
+                case .codex: L("No Codex sessions in the last seven days")
+                case .antigravity: L("No Antigravity sessions in the last seven days")
+                }
+                Text(emptyMessage)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
                     .padding(.vertical, 4)
@@ -1657,11 +1662,15 @@ private struct ClaudeChatRow: View {
         .padding(.leading, 4)
     }
 
-    /// `cd '/path' && claude --resume <id>`: Claude Code finds a chat by the
-    /// folder it ran in. `agy --resume <id>` for Antigravity, whose chats
-    /// carry no folder.
+    /// `cd '/path' && claude --resume <id>` for Claude Code, `cd '/path' &&
+    /// codex resume <id>` for Codex, and `agy --resume <id>` for Antigravity,
+    /// whose chats carry no folder.
     private var resumeCommand: String {
-        let resume = provider == .antigravity ? "agy --resume \(chat.sessionId)" : "claude --resume \(chat.sessionId)"
+        let resume: String = switch provider {
+        case .claude: "claude --resume \(chat.sessionId)"
+        case .codex: "codex resume \(chat.sessionId)"
+        case .antigravity: "agy --resume \(chat.sessionId)"
+        }
         guard let path = chat.path else { return resume }
         return "cd '\(path.replacingOccurrences(of: "'", with: "'\\''"))' && \(resume)"
     }
@@ -2236,9 +2245,9 @@ struct ClaudeSessionAllTabRow: View {
 // MARK: - Provider
 
 /// Whose sessions the views show: the few strings and commands that name the
-/// provider follow it. Claude unless an Antigravity section sets it.
+/// provider follow it. Claude unless a Codex or Antigravity section sets it.
 enum LimitsProvider: Sendable, Equatable {
-    case claude, antigravity
+    case claude, codex, antigravity
 }
 
 private struct LimitsProviderKey: EnvironmentKey {

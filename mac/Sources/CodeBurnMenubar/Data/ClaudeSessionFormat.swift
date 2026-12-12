@@ -186,19 +186,29 @@ enum ClaudeSessionFormat {
 
     /// The reason a session's values are estimated, for its expanded row.
     static func gapReason(_ reason: String, provider: LimitsProvider = .claude) -> String {
-        if provider == .antigravity {
-            switch reason {
-            case "auth": return L("Antigravity was signed out")
-            case "no_windows": return L("Antigravity reported no quota groups")
-            default: return L("the network was unavailable")
+        switch provider {
+        case .antigravity:
+            return switch reason {
+            case "auth": L("Antigravity was signed out")
+            case "no_windows": L("Antigravity reported no quota groups")
+            default: L("the network was unavailable")
             }
-        }
-        return switch reason {
-        case "rate_limited": L("Anthropic asked CodeBurn to slow down")
-        case "auth": L("Claude needed to be reconnected")
-        case "decode": L("Anthropic's answer could not be read")
-        case "no_windows": L("Anthropic reported no limit windows")
-        default: L("the network was unavailable")
+        case .codex:
+            return switch reason {
+            case "rate_limited": L("ChatGPT asked CodeBurn to slow down")
+            case "auth": L("Codex needed to be reconnected")
+            case "decode": L("ChatGPT's answer could not be read")
+            case "no_windows": L("ChatGPT reported no limit windows")
+            default: L("the network was unavailable")
+            }
+        case .claude:
+            return switch reason {
+            case "rate_limited": L("Anthropic asked CodeBurn to slow down")
+            case "auth": L("Claude needed to be reconnected")
+            case "decode": L("Anthropic's answer could not be read")
+            case "no_windows": L("Anthropic reported no limit windows")
+            default: L("the network was unavailable")
+            }
         }
     }
 }
