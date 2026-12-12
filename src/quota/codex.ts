@@ -153,7 +153,7 @@ function normalizePlanType(value: string): string {
     .replace(/[_-]cbp[_-]/g, '_')
 }
 
-function planLabel(value: unknown): string | null {
+export function planLabel(value: unknown): string | null {
   if (typeof value !== 'string' || !value.trim()) return null
   const raw = value.trim()
   const lower = normalizePlanType(raw.toLowerCase())

@@ -60,6 +60,22 @@ struct CodexUsage: Sendable, Equatable {
                 return "\(hours / 24)-day"
             }
         }
+
+        var isFiveHour: Bool {
+            (18_000..<19_000).contains(limitWindowSeconds)
+        }
+
+        var isWeekly: Bool {
+            (604_800..<605_000).contains(limitWindowSeconds)
+        }
+
+        /// True when a bucket sits at 0% with no fixed reset (or a reset
+        /// sliding with `now + limitWindowSeconds`): no window is running.
+        func isIdle(now: Date = Date()) -> Bool {
+            guard usedPercent <= 0.01 else { return false }
+            guard let resetsAt else { return true }
+            return abs(resetsAt.timeIntervalSince(now) - TimeInterval(limitWindowSeconds)) <= 120
+        }
     }
 
     /// Additional per-model / per-feature quotas exposed by ChatGPT alongside
@@ -174,6 +190,48 @@ struct CodexUsage: Sendable, Equatable {
     let creditLimit: CreditLimit?
     let resetCredits: ResetCredits?
     let fetchedAt: Date
+    /// ChatGPT account id (`ChatGPT-Account-Id`) used to fetch this snapshot.
+    let accountId: String?
+
+    init(
+        plan: PlanType,
+        primary: Window?,
+        secondary: Window?,
+        additionalLimits: [AdditionalLimit],
+        creditsBalance: Double?,
+        hasCredits: Bool,
+        creditsUnlimited: Bool,
+        creditLimit: CreditLimit?,
+        resetCredits: ResetCredits?,
+        fetchedAt: Date,
+        accountId: String? = nil
+    ) {
+        self.plan = plan
+        self.primary = primary
+        self.secondary = secondary
+        self.additionalLimits = additionalLimits
+        self.creditsBalance = creditsBalance
+        self.hasCredits = hasCredits
+        self.creditsUnlimited = creditsUnlimited
+        self.creditLimit = creditLimit
+        self.resetCredits = resetCredits
+        self.fetchedAt = fetchedAt
+        self.accountId = accountId
+    }
+
+    var fiveHourWindow: Window? {
+        [primary, secondary].compactMap { $0 }.first(where: \.isFiveHour)
+    }
+
+    var weeklyWindow: Window? {
+        [primary, secondary].compactMap { $0 }.first(where: \.isWeekly)
+    }
+
+    /// True when this workspace settles in credits rather than 5-hour/weekly
+    /// rate windows.
+    var isCreditMeteredOnly: Bool {
+        fiveHourWindow == nil && weeklyWindow == nil && (creditLimit != nil || creditsUnlimited)
+    }
 
     static func planType(from raw: String?) -> PlanType {
         guard let original = raw?.lowercased() else { return .unknown("") }

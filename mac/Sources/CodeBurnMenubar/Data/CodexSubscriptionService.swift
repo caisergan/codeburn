@@ -98,7 +98,9 @@ enum CodexSubscriptionService {
         // chatgpt.com routes the rate_limit envelope per ChatGPT account. Without
         // this header the response often comes back as a guest-shape document
         // missing rate_limit entirely, which our decoder then fails on.
-        if let accountId = try? CodexCredentialStore.currentRecord()?.accountId, !accountId.isEmpty {
+        let accountId = (try? CodexCredentialStore.currentRecord()?.accountId)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        if let accountId {
             request.setValue(accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
 
@@ -123,7 +125,7 @@ enum CodexSubscriptionService {
                 resetCredits = await fetchResetCredits(token: token)
             }
             do {
-                return try decodeUsage(data: data, resetCredits: resetCredits)
+                return try decodeUsage(data: data, resetCredits: resetCredits, accountId: accountId)
             } catch {
                 // Do not log the response body — it's user-account data from
                 // chatgpt.com and is readable by other local users via
@@ -421,7 +423,11 @@ enum CodexSubscriptionService {
     }
 
     /// Internal (not private) so tests can drive it with fixture payloads.
-    static func decodeUsage(data: Data, resetCredits: CodexUsage.ResetCredits? = nil) throws -> CodexUsage {
+    static func decodeUsage(
+        data: Data,
+        resetCredits: CodexUsage.ResetCredits? = nil,
+        accountId: String? = nil
+    ) throws -> CodexUsage {
         let root = try JSONDecoder().decode(UsageDTO.self, from: data)
         // The companion endpoint does not always carry
         // `applicable_available_count`; the usage payload we are already holding
@@ -449,7 +455,8 @@ enum CodexSubscriptionService {
             creditsUnlimited: root.credits?.unlimited ?? false,
             creditLimit: makeCreditLimit(limitDTO, reached: root.spend_control?.reached ?? false),
             resetCredits: credits,
-            fetchedAt: Date()
+            fetchedAt: Date(),
+            accountId: accountId
         )
     }
 

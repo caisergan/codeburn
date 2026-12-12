@@ -161,9 +161,14 @@ private struct TrendInsight: View {
 
     var body: some View {
         if hoursAvailable && store.trendGranularity == .hours {
+            let trendSessions: [ClaudeLimitsReport.Session] = switch store.selectedProvider {
+            case .claude: store.claudeLimits?.sessions ?? []
+            case .codex: store.codexLimits?.sessions ?? []
+            default: []
+            }
             HoursTrend(
                 timeline: store.payload.history.timeline,
-                sessions: store.selectedProvider == .claude ? store.claudeLimits?.sessions ?? [] : [],
+                sessions: trendSessions,
                 showTokens: $showTokens,
                 granularity: Binding(get: { store.trendGranularity }, set: { store.trendGranularity = $0 })
             )
@@ -2412,15 +2417,18 @@ private struct CodexPlanInsight: View {
                 }
             }
         }
+        .task(id: store.codexUsage?.fetchedAt) {
+            await store.refreshCodexLimits(minAge: 30)
+        }
     }
 
     @ViewBuilder
     private func loadedBody(usage: CodexUsage) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(usage.plan.displayName)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(Theme.brandAccent)
                 Spacer()
                 if let resetsAt = (usage.primary ?? usage.secondary)?.resetsAt ?? usage.creditLimit?.resetsAt {
                     Text(L("Resets %@", relativeReset(resetsAt)))
@@ -2428,21 +2436,13 @@ private struct CodexPlanInsight: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            if let primary = usage.primary {
-                UtilizationRow(
-                    label: L("%@ window", primary.windowLabel),
-                    percent: primary.usedPercent,
-                    resetsAt: primary.resetsAt,
-                    projection: pace(for: primary)
-                )
-            }
-            if let secondary = usage.secondary {
-                UtilizationRow(
-                    label: L("%@ window", secondary.windowLabel),
-                    percent: secondary.usedPercent,
-                    resetsAt: secondary.resetsAt,
-                    projection: pace(for: secondary)
-                )
+            VStack(spacing: 8) {
+                if let primary = usage.primary {
+                    rateWindowRow(primary)
+                }
+                if let secondary = usage.secondary {
+                    rateWindowRow(secondary)
+                }
             }
             // Surface non-zero per-model rate limits (Codex Spark, etc.) so
             // power users see them; idle ones stay collapsed.
@@ -2499,10 +2499,35 @@ private struct CodexPlanInsight: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            if !usage.isCreditMeteredOnly, let report = store.codexLimits {
+                let weekPace = usage.weeklyWindow.flatMap { pace(for: $0)?.percent }
+                ClaudeSessionsPlanSection(report: report, weekPace: weekPace)
+                    .environment(\.limitsProvider, .codex)
+                    .padding(.top, 2)
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private func rateWindowRow(_ window: CodexUsage.Window) -> some View {
+        if window.isFiveHour && window.isIdle() && store.codexLimits != nil {
+            VStack(spacing: 3) { ClaudeNoSessionRow() }
+        } else {
+            VStack(spacing: 3) {
+                UtilizationRow(
+                    label: L("%@ window", window.windowLabel),
+                    percent: window.usedPercent,
+                    resetsAt: window.resetsAt,
+                    projection: pace(for: window)
+                )
+                if window.isFiveHour, let session = store.codexLimits?.current.session {
+                    ClaudeSessionSpendLine(session: session)
+                } else if window.isWeekly, let week = store.codexLimits?.current.week {
+                    ClaudeWeekSpendLine(week: week)
+                }
+            }
+        }
     }
 
     /// Codex has no snapshot history yet, so this is the linear phase-1 pace

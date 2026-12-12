@@ -284,20 +284,23 @@ function projectLabel(path: string, fallback: string): string {
   return segments.at(-1) ?? fallback
 }
 
-/// Text Claude Code or another agent wrote into the user's side of a chat:
-/// notifications, command output, caveats, hand-backs, skill bodies.
-const MACHINE_PROMPT = /^\s*(?:<(?:task-notification|local-command-stdout|local-command-stderr|local-command-caveat|system-reminder|bash-input|bash-stdout|bash-stderr)\b|Caveat: The messages below|\[Request interrupted by user|Another Claude session sent a message|This session is being continued from a previous conversation|Base directory for this skill:|Your response above was cut off)/
+/// Text Claude Code, Codex, or another harness wrote into the user's side of a
+/// chat: notifications, command output, caveats, hand-backs, skill/AGENTS bodies.
+const MACHINE_PROMPT = /^\s*(?:<(?:task-notification|local-command-stdout|local-command-stderr|local-command-caveat|system-reminder|bash-input|bash-stdout|bash-stderr|environment_context|turn_aborted)\b|# AGENTS\.md instructions for |Caveat: The messages below|\[Request interrupted by user|\[Heartbeat\] An inactivity wake-up from MonoCode|Another Claude session sent a message|This session is being continued from a previous conversation|Base directory for this skill:|Your response above was cut off)/
 /// A conversation handed over from another tool: the request is the paragraph
 /// after this line, before the prior conversation is quoted.
 const HANDOFF = /^\s*You are continuing an existing conversation handed off from[^\n]*\n/
 const HANDOFF_PRIOR = /\n\s*Prior conversation from /
 
 /// What the user asked, without what tools wrapped around it: image paths,
-/// pasted-content tags, system reminders, a hand-off's preamble; a slash
-/// command reads `/name args`. Empty for text the user did not type.
+/// pasted-content tags, system reminders, MonoCode context wrappers, a hand-off's
+/// preamble; a slash command reads `/name args`. Empty for text the user did not type.
 export function cleanPrompt(raw: string): string {
-  if (MACHINE_PROMPT.test(raw)) return ''
   let text = raw
+    .replace(/<monocode_(?:agents|context)>[\s\S]*?(?:<\/monocode_(?:agents|context)>|$)/g, ' ')
+    .replace(/<local_time>[\s\S]*?(?:<\/local_time>|$)/g, ' ')
+    .replace(/<environment_context>[\s\S]*?(?:<\/environment_context>|$)/g, ' ')
+  if (MACHINE_PROMPT.test(text)) return ''
   const handoff = HANDOFF.exec(text)
   if (handoff) {
     text = text.slice(handoff[0].length)
@@ -312,6 +315,8 @@ export function cleanPrompt(raw: string): string {
   text = text
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ' ')
     .replace(/\[Image(?::[^\]]*| #\d+)\]/g, ' ')
+    .replace(/^\s*(?:Attached file:[^\n]*\n+)+(?:\s*---\s*\n+)?/i, '')
+    .replace(/^\s*Attached file:[^\n]*$/i, '')
     .replace(/<\/?pasted_content\b[^>]*>/g, ' ')
   return clean(redact(text))
 }

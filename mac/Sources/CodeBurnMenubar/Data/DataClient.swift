@@ -160,6 +160,17 @@ struct DataClient {
 
     static let antigravityLimitsSubcommand = ["limits", "--format", "json", "--provider", "antigravity"]
 
+    static let codexLimitsSubcommand = ["limits", "--format", "json", "--provider", "codex"]
+
+    /// Codex 5-hour sessions and weeks (`codeburn limits --provider codex`).
+    /// Read-only and network-free: combines the menubar reading log with
+    /// rate-limit snapshots embedded in local Codex rollouts.
+    static func fetchCodexLimits(
+        qualityOfService: QualityOfService = .utility
+    ) async throws -> ClaudeLimitsReport {
+        try await fetchClaudeLimits(subcommand: codexLimitsSubcommand, qualityOfService: qualityOfService)
+    }
+
     static func antigravityLimitsSubcommand(accountId: String?) -> [String] {
         guard let accountId, !accountId.isEmpty else {
             return antigravityLimitsSubcommand

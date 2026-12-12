@@ -1086,11 +1086,19 @@ private struct ClaudeConfigDirsSection: View {
 
 private struct CodexSettingsTab: View {
     @Environment(AppStore.self) private var store
+    @AppStorage(CodexLiveReadingPreference.defaultsKey)
+    private var liveWhileActive: Bool = true
 
     var body: some View {
         Form {
             Section {
                 CodexConnectionRow()
+            }
+            Section(L("Session numbers")) {
+                Toggle(L("Keep Codex session numbers live while Codex is working"), isOn: $liveWhileActive)
+                Text(L("Checks your Codex quota every 2 minutes while Codex is working and for 10 minutes after. Nothing runs while idle."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
             Section {
                 Text(L("Codex live-quota tracking follows the authoritative `~/.codex/auth.json` session directly and does not create a second Keychain copy. A legacy CodeBurn Keychain item, when present, is read only as a migration fallback. Only ChatGPT-mode auth (Plus / Pro / Team / Business / Edu / Enterprise) is supported. API-key users are billed per request and have a different reporting surface. Credit-metered workspaces report no rate-limit windows, so their monthly credit allowance is shown instead."))

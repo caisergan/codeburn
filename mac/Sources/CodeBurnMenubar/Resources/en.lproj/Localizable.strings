@@ -1025,3 +1025,12 @@
 "Viewing cached account — sign in to this account to warm" = "Viewing cached account — sign in to this account to warm";
 "Viewing pre-tracking logs" = "Viewing pre-tracking logs";
 "Viewing pre-tracking logs · Active: %@" = "Viewing pre-tracking logs · Active: %@";
+
+/* Codex sessions */
+"No Codex sessions in the last seven days" = "No Codex sessions in the last seven days";
+"ChatGPT asked CodeBurn to slow down" = "ChatGPT asked CodeBurn to slow down";
+"Codex needed to be reconnected" = "Codex needed to be reconnected";
+"ChatGPT's answer could not be read" = "ChatGPT's answer could not be read";
+"ChatGPT reported no limit windows" = "ChatGPT reported no limit windows";
+"Keep Codex session numbers live while Codex is working" = "Keep Codex session numbers live while Codex is working";
+"Checks your Codex quota every 2 minutes while Codex is working and for 10 minutes after. Nothing runs while idle." = "Checks your Codex quota every 2 minutes while Codex is working and for 10 minutes after. Nothing runs while idle.";

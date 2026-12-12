@@ -34,6 +34,16 @@ Names are overlaid when returning a report, so renames appear even on memory or
 disk usage-cache hits. The index and cached usage are never rewritten by this
 lookup; session IDs, token counts and costs remain unchanged.
 
+## Session and week usage (`codeburn limits --provider codex`)
+
+The macOS menu bar logs every ChatGPT `/wham/usage` reading to
+`~/.cache/codeburn/codex-limit-readings.jsonl` and refreshes every 2 minutes
+while Codex is writing rollouts (configurable in Settings › Codex).
+`codeburn limits --provider codex` merges that reading log with `rate_limits`
+and `usage_limit_exceeded` records embedded in local Codex rollouts to build
+5-hour sessions and 7-day weeks in Codex › Plan. See
+[docs/design/codex-session-usage.md](../design/codex-session-usage.md).
+
 ## Storage format
 
 JSONL. Validation of the first line is **structural**: it must parse as JSON, have `type === "session_meta"`, and carry a `payload` that is a plain object (not missing, not a scalar, not an array). Files that fail this check are silently skipped.
